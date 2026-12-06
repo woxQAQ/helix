@@ -154,9 +154,7 @@ impl IconTheme {
         {
             check(id)?;
         }
-        for icons in
-            std::iter::once(&raw.directory_icons).chain(named_directory_icons.values())
-        {
+        for icons in std::iter::once(&raw.directory_icons).chain(named_directory_icons.values()) {
             for id in [&icons.collapsed, &icons.expanded].into_iter().flatten() {
                 check(id)?;
             }

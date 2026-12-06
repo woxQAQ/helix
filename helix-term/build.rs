@@ -29,7 +29,11 @@ fn generate_builtin_icons() {
 
     fn parse_quoted(input: &str) -> (String, &str) {
         let mut chars = input.char_indices();
-        assert_eq!(chars.next().map(|(_, c)| c), Some('"'), "expected '\"' in {input:?}");
+        assert_eq!(
+            chars.next().map(|(_, c)| c),
+            Some('"'),
+            "expected '\"' in {input:?}"
+        );
         let mut out = String::new();
         while let Some((idx, ch)) = chars.next() {
             match ch {
@@ -81,7 +85,11 @@ fn generate_builtin_icons() {
             continue;
         }
         let (key, rest) = parse_quoted(line);
-        let rest = rest.trim_start().strip_prefix('=').expect("expected '='").trim_start();
+        let rest = rest
+            .trim_start()
+            .strip_prefix('=')
+            .expect("expected '='")
+            .trim_start();
         match section {
             "file_icons" => {
                 let (val, _) = parse_quoted(rest);
@@ -103,13 +111,18 @@ fn generate_builtin_icons() {
             "file_suffixes" => {
                 let (val, _) = parse_quoted(rest);
                 assert!(
-                    file_suffixes.insert(key.to_ascii_lowercase(), val).is_none(),
+                    file_suffixes
+                        .insert(key.to_ascii_lowercase(), val)
+                        .is_none(),
                     "duplicate file_suffix"
                 );
             }
             "language_icons" => {
                 let (val, _) = parse_quoted(rest);
-                assert!(language_icons.insert(key, val).is_none(), "duplicate language_icon");
+                assert!(
+                    language_icons.insert(key, val).is_none(),
+                    "duplicate language_icon"
+                );
             }
             "directory_icons" => {
                 let (val, _) = parse_quoted(rest);
@@ -190,9 +203,19 @@ fn generate_builtin_icons() {
         writeln!(out, "    ({k:?}, {v:?}),").unwrap();
     }
     out.push_str("];\n\n");
-    writeln!(out, "pub(super) const BUILTIN_DIR_COLLAPSED: &str = {dir_collapsed:?};").unwrap();
-    writeln!(out, "pub(super) const BUILTIN_DIR_EXPANDED: &str = {dir_expanded:?};").unwrap();
-    out.push_str("\npub(super) type NamedDirIcons = (Option<&'static str>, Option<&'static str>);\n");
+    writeln!(
+        out,
+        "pub(super) const BUILTIN_DIR_COLLAPSED: &str = {dir_collapsed:?};"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "pub(super) const BUILTIN_DIR_EXPANDED: &str = {dir_expanded:?};"
+    )
+    .unwrap();
+    out.push_str(
+        "\npub(super) type NamedDirIcons = (Option<&'static str>, Option<&'static str>);\n",
+    );
     out.push_str("pub(super) const BUILTIN_NAMED_DIRECTORIES: &[(&str, NamedDirIcons)] = &[\n");
     for (k, (c, e)) in &named_dirs {
         writeln!(out, "    ({k:?}, ({c:?}, {e:?})),").unwrap();
@@ -200,7 +223,8 @@ fn generate_builtin_icons() {
     out.push_str("];\n");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    std::fs::write(out_dir.join("builtin_icons.rs"), out).expect("failed to write builtin_icons.rs");
+    std::fs::write(out_dir.join("builtin_icons.rs"), out)
+        .expect("failed to write builtin_icons.rs");
 }
 
 #[cfg(windows)]

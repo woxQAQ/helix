@@ -122,8 +122,7 @@ impl FileWatcher {
                     break;
                 }
                 let snapshot = registration_inputs.lock().unwrap().clone();
-                let mut directories: HashSet<PathBuf> =
-                    snapshot.doc_parents.into_iter().collect();
+                let mut directories: HashSet<PathBuf> = snapshot.doc_parents.into_iter().collect();
                 if let Some(root) = &snapshot.explorer_root {
                     directories.insert(root.clone());
                 }
@@ -236,7 +235,10 @@ impl FileWatcher {
             && editor
                 .documents()
                 .filter_map(|doc| Some((doc.id(), doc.path()?)))
-                .eq(self.doc_paths.iter().map(|(id, path)| (*id, path.as_path())))
+                .eq(self
+                    .doc_paths
+                    .iter()
+                    .map(|(id, path)| (*id, path.as_path())))
         {
             return;
         }

@@ -20,13 +20,13 @@ mod test {
     mod command_line;
     mod commands;
     mod comments;
+    mod completion;
     mod context_menu;
     mod file_explorer;
     mod file_watcher;
     mod folding;
     mod git;
     mod inline_hunk;
-    mod completion;
     mod movement;
     mod splits;
     mod terminal;

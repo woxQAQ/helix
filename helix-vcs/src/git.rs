@@ -333,7 +333,8 @@ fn status(
     // No filtering based on path
     let empty_patterns = vec![];
 
-    let status_iter: Box<dyn Iterator<Item = Result<gix::status::Item>>> = if options.include_staged {
+    let status_iter: Box<dyn Iterator<Item = Result<gix::status::Item>>> = if options.include_staged
+    {
         Box::new(
             status_platform
                 .into_iter(empty_patterns)?

@@ -321,7 +321,8 @@ fn read_children(
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .into_owned();
-            let ignored = parent_ignored || unignored.as_ref().is_some_and(|set| !set.contains(&path));
+            let ignored =
+                parent_ignored || unignored.as_ref().is_some_and(|set| !set.contains(&path));
             let icon = resolve_entry_icons(&path, is_dir, icons, loader);
             Entry {
                 path,
@@ -365,7 +366,10 @@ fn build_tree_dfs(
                 loader,
                 out,
             ) {
-                log::debug!("could not expand {} during refresh: {err}", child_path.display());
+                log::debug!(
+                    "could not expand {} during refresh: {err}",
+                    child_path.display()
+                );
                 if let Some(last) = out.last_mut() {
                     last.expanded = false;
                 }
@@ -1066,8 +1070,12 @@ impl FileExplorer {
         }
         self.root_icon = self.icons.directory_icon(&self.root, true);
         for entry in &mut self.entries {
-            entry.icon =
-                resolve_entry_icons(&entry.path, entry.is_dir, Some(self.icons.as_ref()), &loader);
+            entry.icon = resolve_entry_icons(
+                &entry.path,
+                entry.is_dir,
+                Some(self.icons.as_ref()),
+                &loader,
+            );
         }
         self.cached_icons_ptr = icons_ptr;
         self.cached_loader_ptr = loader_ptr;

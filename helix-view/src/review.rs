@@ -568,10 +568,7 @@ impl ReviewAnnotations {
             .position(|note| note.id == focus.id)?;
         let note = &self.snapshot.notes[idx];
         let anchor = note.anchor;
-        let start = self
-            .snapshot
-            .notes
-            .partition_point(|n| n.anchor < anchor);
+        let start = self.snapshot.notes.partition_point(|n| n.anchor < anchor);
         let first: usize = self.snapshot.notes[start..idx]
             .iter()
             .map(ReviewNote::row_count)
@@ -722,7 +719,10 @@ impl Review {
         let uncommitted = doc.changes().clone();
         let mut comments = std::mem::take(&mut doc.comments);
         for comment in &mut comments {
-            let base = committed.get(&comment.id).copied().unwrap_or(comment.anchor);
+            let base = committed
+                .get(&comment.id)
+                .copied()
+                .unwrap_or(comment.anchor);
             comment.anchor = base.map(&uncommitted);
         }
         doc.invalidate_review_all();

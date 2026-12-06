@@ -1453,7 +1453,9 @@ impl Document {
         self.version_control_head = head;
         match base {
             Some((diff_base, digest)) => {
-                if self.diff_base_digest == Some(digest) && self.diff_base.as_ref() == Some(&diff_base) {
+                if self.diff_base_digest == Some(digest)
+                    && self.diff_base.as_ref() == Some(&diff_base)
+                {
                     return;
                 }
                 self.diff_base_digest = Some(digest);
@@ -2198,7 +2200,8 @@ impl Document {
     pub fn set_diff_base(&mut self, diff_base: Vec<u8>) {
         let digest = diff_base_bytes_digest(&diff_base);
         if let Ok((diff_base, ..)) = from_reader(&mut diff_base.as_slice(), Some(self.encoding)) {
-            if self.diff_base_digest == Some(digest) && self.diff_base.as_ref() == Some(&diff_base) {
+            if self.diff_base_digest == Some(digest) && self.diff_base.as_ref() == Some(&diff_base)
+            {
                 return;
             }
             self.diff_base_digest = Some(digest);

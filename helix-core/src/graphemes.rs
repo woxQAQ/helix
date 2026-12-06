@@ -98,13 +98,21 @@ impl Display for Grapheme<'_> {
 /// one-cell replacement character when rendering.
 #[must_use]
 pub fn render_grapheme(g: &str) -> Cow<'_, str> {
+    if g.len() == 1 {
+        let b = g.as_bytes()[0];
+        return if (0x20..0x7f).contains(&b) {
+            Cow::Borrowed(g)
+        } else {
+            Cow::Borrowed("\u{FFFD}")
+        };
+    }
     if g.chars().any(char::is_control) {
         g.chars()
             .map(|ch| if ch.is_control() { '\u{FFFD}' } else { ch })
             .collect::<String>()
             .into()
     } else {
-        g.into()
+        Cow::Borrowed(g)
     }
 }
 

@@ -2,14 +2,18 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use arc_swap::ArcSwap;
+use helix_core::syntax::Loader;
 use helix_vcs::FileChange;
 
 use helix_view::{
-    editor::Action,
+    editor::{Action, FileExplorerConfig},
     graphics::{Color, Rect, Style},
     input::{Event, MouseButton, MouseEventKind},
     Editor, Theme,
@@ -31,19 +35,30 @@ struct Entry {
     ignored: bool,
     depth: usize,
     expanded: bool,
+    /// Cached icon glyphs: `[file_or_collapsed_dir, expanded_dir]`.
+    icon: [char; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GitStatus {
-    Untracked,
-    Added,
-    Deleted,
-    Renamed,
-    Modified,
-    Conflict,
+    Untracked = 0,
+    Added = 1,
+    Deleted = 2,
+    Renamed = 3,
+    Modified = 4,
+    Conflict = 5,
 }
 
 impl GitStatus {
+    const ALL: [Self; 6] = [
+        Self::Untracked,
+        Self::Added,
+        Self::Deleted,
+        Self::Renamed,
+        Self::Modified,
+        Self::Conflict,
+    ];
+
     fn display(self) -> (&'static str, &'static str) {
         match self {
             Self::Untracked => ("?", "diff.plus"),
@@ -98,28 +113,295 @@ impl GitStatuses {
         width.saturating_sub(self.len() + usize::from(self.len() != 0))
     }
 
-    fn render(self, right: u16, y: u16, surface: &mut Surface, theme: &Theme, base: Style) {
+    fn render(
+        self,
+        right: u16,
+        y: u16,
+        surface: &mut Surface,
+        colors: &[Option<Color>; 6],
+        base: Style,
+    ) {
         let x = right - self.len() as u16;
         for (offset, status) in self.iter().enumerate() {
             let mut style = base;
-            style.fg = status.foreground(theme).or(style.fg);
-            surface.set_stringn(x + offset as u16, y, status.display().0, 1, style);
+            style.fg = colors[status as usize].or(style.fg);
+            surface.set_grapheme(x + offset as u16, y, status.display().0, 1, style);
         }
     }
+}
+
+/// Snapshot parameters captured on the UI thread for off-thread directory tree rebuilds.
+pub(crate) struct RefreshRequest {
+    root: PathBuf,
+    workspace_root: PathBuf,
+    expanded: HashSet<PathBuf>,
+    config: FileExplorerConfig,
+    icons: Arc<file_icons::IconTheme>,
+    syn_loader: Arc<Loader>,
+    generation: u64,
+}
+
+pub(crate) struct RefreshSnapshot {
+    root: PathBuf,
+    root_ignored: bool,
+    entries: Vec<Entry>,
+    icons_ptr: usize,
+    loader_ptr: usize,
+    generation: u64,
+}
+
+impl RefreshRequest {
+    pub(crate) fn run(self) -> io::Result<RefreshSnapshot> {
+        let root_ignored = is_root_ignored(
+            &self.root,
+            &self.workspace_root,
+            self.config.follow_symlinks,
+        );
+        let mut entries = Vec::new();
+        let icons_ref = self.config.icons.then_some(self.icons.as_ref());
+        build_tree_dfs(
+            &self.root,
+            0,
+            root_ignored,
+            &self.expanded,
+            &self.config,
+            icons_ref,
+            &self.syn_loader,
+            &mut entries,
+        )?;
+        Ok(RefreshSnapshot {
+            root: self.root,
+            root_ignored,
+            entries,
+            icons_ptr: if self.config.icons {
+                Arc::as_ptr(&self.icons) as usize
+            } else {
+                0
+            },
+            loader_ptr: if self.config.icons {
+                Arc::as_ptr(&self.syn_loader) as usize
+            } else {
+                0
+            },
+            generation: self.generation,
+        })
+    }
+}
+
+fn is_root_ignored(root: &Path, workspace_root: &Path, follow_symlinks: bool) -> bool {
+    // Only inspect ancestors inside the workspace root; never walk above it toward `/`.
+    if !root.starts_with(workspace_root) || root == workspace_root {
+        return false;
+    }
+    let config_ignore = helix_loader::config_dir().join("ignore");
+    let mut current = root;
+    while current != workspace_root {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        let target = current.to_path_buf();
+        let parent_buf = parent.to_path_buf();
+        let visible = ignore::WalkBuilder::new(parent)
+            .hidden(false)
+            .parents(true)
+            .follow_links(follow_symlinks)
+            .max_depth(Some(1))
+            .add_custom_ignore_filename(&config_ignore)
+            .add_custom_ignore_filename(".helix/ignore")
+            .filter_entry(move |entry| entry.path() == parent_buf || entry.path() == target)
+            .build()
+            .filter_map(Result::ok)
+            .any(|entry| entry.path() == current);
+        if !visible {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+fn list_directory(dir: &Path, config: &FileExplorerConfig) -> io::Result<Vec<(PathBuf, bool)>> {
+    dir.read_dir()?;
+    let config_ignore = helix_loader::config_dir().join("ignore");
+    let mut content: Vec<(PathBuf, bool)> = ignore::WalkBuilder::new(dir)
+        .hidden(config.hidden)
+        .parents(config.parents)
+        .ignore(config.ignore)
+        .follow_links(config.follow_symlinks)
+        .git_ignore(config.git_ignore)
+        .git_global(config.git_global)
+        .git_exclude(config.git_exclude)
+        .max_depth(Some(1))
+        .add_custom_ignore_filename(&config_ignore)
+        .add_custom_ignore_filename(".helix/ignore")
+        .types(super::get_excluded_types())
+        .build()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if path == dir {
+                return None;
+            }
+            let is_dir = entry
+                .file_type()
+                .map_or_else(|| path.is_dir(), |ft| ft.is_dir());
+            Some((path.to_path_buf(), is_dir))
+        })
+        .collect();
+    content.sort_by(|(path1, is_dir1), (path2, is_dir2)| (!is_dir1, path1).cmp(&(!is_dir2, path2)));
+    Ok(content)
+}
+
+fn unignored_children(dir: &Path, config: &FileExplorerConfig) -> Option<HashSet<PathBuf>> {
+    // When all ignore filters are already enabled in the listing walk, every returned child
+    // is guaranteed unignored, so a second WalkBuilder pass is unnecessary.
+    if config.parents
+        && config.ignore
+        && config.git_ignore
+        && config.git_global
+        && config.git_exclude
+    {
+        return None;
+    }
+    let config_ignore = helix_loader::config_dir().join("ignore");
+    Some(
+        ignore::WalkBuilder::new(dir)
+            .hidden(false)
+            .parents(true)
+            .follow_links(config.follow_symlinks)
+            .max_depth(Some(1))
+            .add_custom_ignore_filename(&config_ignore)
+            .add_custom_ignore_filename(".helix/ignore")
+            .build()
+            .filter_map(Result::ok)
+            .map(|entry| entry.into_path())
+            .collect(),
+    )
+}
+
+fn resolve_entry_icons(
+    path: &Path,
+    is_dir: bool,
+    icons: Option<&file_icons::IconTheme>,
+    loader: &Loader,
+) -> [char; 2] {
+    let Some(icons) = icons else {
+        return ['\0', '\0'];
+    };
+    if is_dir {
+        [
+            icons.directory_icon(path, false),
+            icons.directory_icon(path, true),
+        ]
+    } else {
+        let glyph = icons.file_icon(path, loader);
+        [glyph, glyph]
+    }
+}
+
+fn read_children(
+    dir: &Path,
+    depth: usize,
+    parent_ignored: bool,
+    config: &FileExplorerConfig,
+    icons: Option<&file_icons::IconTheme>,
+    loader: &Loader,
+) -> io::Result<Vec<Entry>> {
+    let items = list_directory(dir, config)?;
+    let unignored = if parent_ignored {
+        None
+    } else {
+        unignored_children(dir, config)
+    };
+    Ok(items
+        .into_iter()
+        .map(|(path, is_dir)| {
+            let name = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let ignored = parent_ignored || unignored.as_ref().is_some_and(|set| !set.contains(&path));
+            let icon = resolve_entry_icons(&path, is_dir, icons, loader);
+            Entry {
+                path,
+                name,
+                is_dir,
+                ignored,
+                depth,
+                expanded: false,
+                icon,
+            }
+        })
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tree_dfs(
+    dir: &Path,
+    depth: usize,
+    parent_ignored: bool,
+    expanded: &HashSet<PathBuf>,
+    config: &FileExplorerConfig,
+    icons: Option<&file_icons::IconTheme>,
+    loader: &Loader,
+    out: &mut Vec<Entry>,
+) -> io::Result<()> {
+    let children = read_children(dir, depth, parent_ignored, config, icons, loader)?;
+    for mut entry in children {
+        let should_expand = entry.is_dir && expanded.contains(&entry.path);
+        let child_path = should_expand.then(|| entry.path.clone());
+        let child_ignored = entry.ignored;
+        entry.expanded = should_expand;
+        out.push(entry);
+        if let Some(child_path) = child_path {
+            if let Err(err) = build_tree_dfs(
+                &child_path,
+                depth + 1,
+                child_ignored,
+                expanded,
+                config,
+                icons,
+                loader,
+                out,
+            ) {
+                log::debug!("could not expand {} during refresh: {err}", child_path.display());
+                if let Some(last) = out.last_mut() {
+                    last.expanded = false;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct GitStatusSnapshot {
+    statuses: HashMap<PathBuf, GitStatuses>,
+    /// Directories reported as collapsed untracked subtrees by `gix`.
+    untracked_dirs: HashSet<PathBuf>,
 }
 
 /// A persistent directory tree beside the editor's document views.
 pub(super) struct FileExplorer {
     root: PathBuf,
+    root_title: String,
+    workspace_root: PathBuf,
+    root_ignored: bool,
     icons: Arc<file_icons::IconTheme>,
+    root_icon: char,
+    cached_icons_ptr: usize,
+    cached_loader_ptr: usize,
     entries: Vec<Entry>,
     selected: usize,
     offset: usize,
     reveal_selection: bool,
     current_path: Option<PathBuf>,
     area: Rect,
-    git_status: Arc<ArcSwap<HashMap<PathBuf, GitStatuses>>>,
-    unignored: HashMap<PathBuf, HashSet<PathBuf>>,
+    git_status: Arc<ArcSwap<GitStatusSnapshot>>,
+    git_status_gen: Arc<AtomicU64>,
+    git_status_cancel: Arc<AtomicBool>,
+    tree_generation: u64,
     pub focused: bool,
 }
 
@@ -141,19 +423,56 @@ pub(super) enum Outcome {
 
 impl FileExplorer {
     pub fn new(root: PathBuf, editor: &Editor) -> io::Result<Self> {
-        let mut unignored = HashMap::new();
-        let entries = Self::children(&root, 0, editor, &mut unignored)?;
+        let config = &editor.config().file_explorer;
+        let workspace_root = helix_loader::find_workspace_in(&root).0;
+        let root_ignored = is_root_ignored(&root, &workspace_root, config.follow_symlinks);
+        let icons = if config.icons {
+            file_icons::IconTheme::load(&helix_loader::config_dir().join("icons.toml"))
+        } else {
+            file_icons::IconTheme::builtin()
+        };
+        let loader = editor.syn_loader.load();
+        let icons_ref = config.icons.then_some(icons.as_ref());
+        let entries = read_children(&root, 0, root_ignored, config, icons_ref, &loader)?;
+        let root_title = root
+            .file_name()
+            .unwrap_or(root.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let root_icon = if config.icons {
+            icons.directory_icon(&root, true)
+        } else {
+            '\0'
+        };
+        let cached_icons_ptr = if config.icons {
+            Arc::as_ptr(&icons) as usize
+        } else {
+            0
+        };
+        let cached_loader_ptr = if config.icons {
+            Arc::as_ptr(&loader) as usize
+        } else {
+            0
+        };
         let mut explorer = Self {
             root,
-            icons: file_icons::IconTheme::load(&helix_loader::config_dir().join("icons.toml")),
+            root_title,
+            workspace_root,
+            root_ignored,
+            icons,
+            root_icon,
+            cached_icons_ptr,
+            cached_loader_ptr,
             entries,
             selected: 0,
             offset: 0,
             reveal_selection: true,
             current_path: None,
             area: Rect::default(),
-            git_status: Arc::new(ArcSwap::from_pointee(HashMap::new())),
-            unignored,
+            git_status: Arc::new(ArcSwap::from_pointee(GitStatusSnapshot::default())),
+            git_status_gen: Arc::new(AtomicU64::new(0)),
+            git_status_cancel: Arc::new(AtomicBool::new(false)),
+            tree_generation: 0,
             focused: true,
         };
         explorer.sync_current_file(editor)?;
@@ -175,6 +494,9 @@ impl FileExplorer {
         let Some(path) = path else {
             return Ok(());
         };
+        if !path.starts_with(&self.root) {
+            return Ok(());
+        }
         // Reveal only the ancestors of the current file; other directories remain lazy.
         let mut index = 0;
         while index < self.entries.len() {
@@ -193,24 +515,40 @@ impl FileExplorer {
     }
 
     fn refresh_git_status(&mut self, editor: &Editor) {
-        // Each refresh publishes to its own snapshot, so an older scan cannot replace a newer one.
-        let snapshot = Arc::new(ArcSwap::from(self.git_status.load_full()));
-        self.git_status = snapshot.clone();
+        // Cancel any previous in-flight status scan before launching a new one.
+        self.git_status_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.git_status_cancel = cancel.clone();
+        let generation = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let latest = self.git_status_gen.clone();
+        let snapshot = self.git_status.clone();
         let root = self.root.clone();
         let providers = editor.diff_providers.clone();
         let trust_full = editor
             .workspace_trust
             .query(
-                &helix_loader::find_workspace_in(&root).0,
+                &self.workspace_root,
                 helix_loader::workspace_trust::TrustQuery::Git,
             )
             .is_trusted();
         tokio::spawn(async move {
             let mut statuses = HashMap::<PathBuf, GitStatuses>::new();
-            if let Some(changes) = providers.file_statuses(root.clone(), trust_full).await {
+            let mut untracked_dirs = HashSet::<PathBuf>::new();
+            if let Some(changes) = providers
+                .file_statuses(root.clone(), trust_full, cancel.clone())
+                .await
+            {
+                if cancel.load(Ordering::Relaxed) || latest.load(Ordering::Relaxed) != generation {
+                    return;
+                }
                 for change in changes {
                     let status = match &change {
-                        FileChange::Untracked { .. } => GitStatus::Untracked,
+                        FileChange::Untracked { path } => {
+                            if path.is_dir() {
+                                untracked_dirs.insert(path.clone());
+                            }
+                            GitStatus::Untracked
+                        }
                         FileChange::Added { .. } => GitStatus::Added,
                         FileChange::Deleted { .. } => GitStatus::Deleted,
                         FileChange::Renamed { .. } => GitStatus::Renamed,
@@ -220,10 +558,13 @@ impl FileExplorer {
                     let mut record = |path: &Path| {
                         for ancestor in path.ancestors().take_while(|path| path.starts_with(&root))
                         {
-                            statuses
-                                .entry(ancestor.to_path_buf())
-                                .or_default()
-                                .insert(status);
+                            if let Some(existing) = statuses.get_mut(ancestor) {
+                                existing.insert(status);
+                            } else {
+                                let mut s = GitStatuses::default();
+                                s.insert(status);
+                                statuses.insert(ancestor.to_path_buf(), s);
+                            }
                         }
                     };
                     record(change.path());
@@ -232,53 +573,15 @@ impl FileExplorer {
                     }
                 }
             }
-            snapshot.store(Arc::new(statuses));
+            if cancel.load(Ordering::Relaxed) || latest.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            snapshot.store(Arc::new(GitStatusSnapshot {
+                statuses,
+                untracked_dirs,
+            }));
             helix_event::request_redraw();
         });
-    }
-
-    fn children(
-        root: &Path,
-        depth: usize,
-        editor: &Editor,
-        unignored: &mut HashMap<PathBuf, HashSet<PathBuf>>,
-    ) -> io::Result<Vec<Entry>> {
-        root.read_dir()?;
-        Ok(super::directory_content(root, editor, false)?
-            .into_iter()
-            .filter(|(path, _)| *path != root.join(".."))
-            .map(|(path, is_dir)| Entry {
-                name: path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .into_owned(),
-                ignored: path.ancestors().any(|ancestor| {
-                    let Some(parent) = ancestor.parent() else {
-                        return false;
-                    };
-                    let visible = unignored.entry(parent.to_path_buf()).or_insert_with(|| {
-                        // Classify independently of the options that hide entries in the tree.
-                        ignore::WalkBuilder::new(parent)
-                            .hidden(false)
-                            .parents(true)
-                            .follow_links(editor.config().file_explorer.follow_symlinks)
-                            .max_depth(Some(1))
-                            .add_custom_ignore_filename(helix_loader::config_dir().join("ignore"))
-                            .add_custom_ignore_filename(".helix/ignore")
-                            .build()
-                            .filter_map(Result::ok)
-                            .map(|entry| entry.into_path())
-                            .collect()
-                    });
-                    !visible.contains(ancestor)
-                }),
-                path,
-                is_dir,
-                depth,
-                expanded: false,
-            })
-            .collect())
     }
 
     fn expand(&mut self, index: usize, editor: &Editor) -> io::Result<()> {
@@ -286,9 +589,20 @@ impl FileExplorer {
         if !entry.is_dir || entry.expanded {
             return Ok(());
         }
-        let children = Self::children(&entry.path, entry.depth + 1, editor, &mut self.unignored)?;
+        let config = &editor.config().file_explorer;
+        let loader = editor.syn_loader.load();
+        let icons_ref = config.icons.then_some(self.icons.as_ref());
+        let children = read_children(
+            &entry.path,
+            entry.depth + 1,
+            entry.ignored,
+            config,
+            icons_ref,
+            &loader,
+        )?;
         self.entries[index].expanded = true;
         self.entries.splice(index + 1..index + 1, children);
+        self.tree_generation = self.tree_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -300,51 +614,60 @@ impl FileExplorer {
             .map_or(self.entries.len(), |index| self.selected + 1 + index);
         self.entries.drain(self.selected + 1..end);
         self.entries[self.selected].expanded = false;
+        self.tree_generation = self.tree_generation.wrapping_add(1);
     }
 
     pub(super) fn root(&self) -> &Path {
         &self.root
     }
 
-    pub(super) fn refresh(&mut self, editor: &Editor) -> io::Result<()> {
-        let expanded: HashSet<_> = self
+    pub(crate) fn snapshot_request(&self, editor: &Editor) -> RefreshRequest {
+        let expanded = self
             .entries
             .iter()
             .filter(|entry| entry.expanded)
             .map(|entry| entry.path.clone())
             .collect();
-        let mut unignored = HashMap::new();
-        let entries = Self::children(&self.root, 0, editor, &mut unignored)?;
-        let mut refreshed = Self {
+        RefreshRequest {
             root: self.root.clone(),
+            workspace_root: self.workspace_root.clone(),
+            expanded,
+            config: editor.config().file_explorer.clone(),
             icons: self.icons.clone(),
-            entries,
-            selected: self.selected,
-            offset: self.offset,
-            reveal_selection: self.reveal_selection,
-            current_path: self.current_path.clone(),
-            area: self.area,
-            git_status: self.git_status.clone(),
-            unignored,
-            focused: self.focused,
-        };
-        let mut index = 0;
-        while index < refreshed.entries.len() {
-            if expanded.contains(&refreshed.entries[index].path) {
-                refreshed.expand(index, editor)?;
-            }
-            index += 1;
+            syn_loader: editor.syn_loader.load_full(),
+            generation: self.tree_generation,
         }
-        if let Some(selected) = self.entries.get(self.selected) {
-            refreshed.selected = refreshed
-                .entries
+    }
+
+    pub(crate) fn apply_snapshot(&mut self, snapshot: RefreshSnapshot, editor: &Editor) {
+        if snapshot.root != self.root || snapshot.generation != self.tree_generation {
+            return;
+        }
+        self.replace_entries(
+            snapshot.entries,
+            snapshot.root_ignored,
+            snapshot.icons_ptr,
+            snapshot.loader_ptr,
+            editor,
+        );
+    }
+
+    fn replace_entries(
+        &mut self,
+        new_entries: Vec<Entry>,
+        root_ignored: bool,
+        icons_ptr: usize,
+        loader_ptr: usize,
+        editor: &Editor,
+    ) {
+        let next_selected = if let Some(selected) = self.entries.get(self.selected) {
+            new_entries
                 .iter()
                 .position(|e| e.path == selected.path)
                 .unwrap_or_else(|| {
                     // After deletion, follow the next surviving entry in the old display order.
                     // Unrelated inserts or removals may have shifted all its row numbers.
-                    let rows: HashMap<_, _> = refreshed
-                        .entries
+                    let rows: HashMap<_, _> = new_entries
                         .iter()
                         .enumerate()
                         .map(|(row, entry)| (&entry.path, row))
@@ -354,10 +677,29 @@ impl FileExplorer {
                         .chain(self.entries[..self.selected].iter().rev())
                         .find_map(|entry| rows.get(&entry.path).copied())
                         .unwrap_or(0)
-                });
-        }
-        refreshed.refresh_git_status(editor);
-        *self = refreshed;
+                })
+        } else {
+            0
+        };
+        self.entries = new_entries;
+        self.root_ignored = root_ignored;
+        self.selected = next_selected;
+        self.cached_icons_ptr = icons_ptr;
+        self.cached_loader_ptr = loader_ptr;
+        self.tree_generation = self.tree_generation.wrapping_add(1);
+        self.refresh_git_status(editor);
+    }
+
+    pub(super) fn refresh(&mut self, editor: &Editor) -> io::Result<()> {
+        let request = self.snapshot_request(editor);
+        let snapshot = request.run()?;
+        self.replace_entries(
+            snapshot.entries,
+            snapshot.root_ignored,
+            snapshot.icons_ptr,
+            snapshot.loader_ptr,
+            editor,
+        );
         Ok(())
     }
 
@@ -534,7 +876,9 @@ impl FileExplorer {
                         editor.status_msg = None;
                         editor.reset_idle_timer();
                     }
-                    _ => {}
+                    // Unhandled hover/release/drag events over the sidebar must not trigger
+                    // full-editor redraws.
+                    _ => return Outcome::Ignored,
                 }
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Right) => {
@@ -713,6 +1057,22 @@ impl FileExplorer {
         Rect::new(area.x + width, area.y, area.width - width, area.height)
     }
 
+    fn ensure_icon_cache(&mut self, editor: &Editor) {
+        let loader = editor.syn_loader.load();
+        let icons_ptr = Arc::as_ptr(&self.icons) as usize;
+        let loader_ptr = Arc::as_ptr(&loader) as usize;
+        if self.cached_icons_ptr == icons_ptr && self.cached_loader_ptr == loader_ptr {
+            return;
+        }
+        self.root_icon = self.icons.directory_icon(&self.root, true);
+        for entry in &mut self.entries {
+            entry.icon =
+                resolve_entry_icons(&entry.path, entry.is_dir, Some(self.icons.as_ref()), &loader);
+        }
+        self.cached_icons_ptr = icons_ptr;
+        self.cached_loader_ptr = loader_ptr;
+    }
+
     pub fn render(&mut self, surface: &mut Surface, editor: &Editor) {
         if let Err(err) = self.sync_current_file(editor) {
             log::warn!("Failed to reveal current file in explorer: {err}");
@@ -723,35 +1083,62 @@ impl FileExplorer {
         }
         let theme = &editor.theme;
         let icons = editor.config().file_explorer.icons;
-        let loader = editor.syn_loader.load();
+        if icons {
+            self.ensure_icon_cache(editor);
+        }
         let git_status = self.git_status.load();
         let width = usize::from(area.width - 1);
-        let header = if self.focused {
+
+        // Hoist all theme lookups once per frame instead of repeating them per visible row.
+        let header_style = theme.get(if self.focused {
             "ui.statusline"
         } else {
             "ui.statusline.inactive"
-        };
-        surface.set_style(area.with_height(1), theme.get(header));
-        let title = self
-            .root
-            .file_name()
-            .unwrap_or(self.root.as_os_str())
-            .to_string_lossy();
-        let title = if icons {
-            format!("{} {title}", self.icons.directory_icon(&self.root, true))
+        });
+        let bg_style = theme.get("ui.background");
+        let selected_style = theme.get(if self.focused {
+            "ui.selection.primary"
         } else {
-            title.into_owned()
-        };
-        let root_status = git_status.get(&self.root).copied().unwrap_or_default();
-        let header_style = theme.get(header);
-        surface.set_stringn(
-            area.x,
-            area.y,
-            &title,
-            root_status.label_width(width),
-            header_style,
-        );
-        root_status.render(area.right() - 1, area.y, surface, theme, header_style);
+            "ui.selection"
+        });
+        let dir_style = theme.get("ui.text.directory");
+        let text_style = theme.get("ui.text");
+        let ignored_style = theme
+            .try_get_exact("ui.file-explorer.ignored")
+            .unwrap_or_else(|| theme.get("ui.text.inactive"));
+        let window_style = theme.get("ui.window");
+        let git_colors = GitStatus::ALL.map(|status| status.foreground(theme));
+
+        surface.set_style(area.with_height(1), header_style);
+        let root_status = git_status
+            .statuses
+            .get(&self.root)
+            .copied()
+            .unwrap_or_default();
+        let root_label_width = root_status.label_width(width);
+        let mut icon_buf = [0u8; 4];
+        if icons && root_label_width > 0 {
+            let icon_str = self.root_icon.encode_utf8(&mut icon_buf);
+            surface.set_grapheme(area.x, area.y, icon_str, 1, header_style);
+            if root_label_width > 2 {
+                surface.set_stringn(
+                    area.x + 2,
+                    area.y,
+                    &self.root_title,
+                    root_label_width - 2,
+                    header_style,
+                );
+            }
+        } else {
+            surface.set_stringn(
+                area.x,
+                area.y,
+                &self.root_title,
+                root_label_width,
+                header_style,
+            );
+        }
+        root_status.render(area.right() - 1, area.y, surface, &git_colors, header_style);
 
         let height = usize::from(area.height - 1);
         // Mouse scrolling may leave the selection outside the viewport.
@@ -763,6 +1150,25 @@ impl FileExplorer {
             self.reveal_selection = false;
         }
         self.offset = self.offset.min(self.entries.len().saturating_sub(height));
+
+        // Propagate collapsed untracked directory state to visible descendants without
+        // enumerating every file inside untracked directories during `git status`.
+        let mut untracked_ancestor_depth: Option<usize> = None;
+        if self.offset > 0 && !git_status.untracked_dirs.is_empty() {
+            let mut min_depth = self.entries[self.offset].depth;
+            for entry in self.entries[..self.offset].iter().rev() {
+                if entry.depth < min_depth {
+                    min_depth = entry.depth;
+                    if entry.is_dir && git_status.untracked_dirs.contains(&entry.path) {
+                        untracked_ancestor_depth = Some(entry.depth);
+                    }
+                    if min_depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
         for (row, entry) in self
             .entries
             .iter()
@@ -770,57 +1176,62 @@ impl FileExplorer {
             .take(height)
             .enumerate()
         {
+            if untracked_ancestor_depth.is_some_and(|d| entry.depth <= d) {
+                untracked_ancestor_depth = None;
+            }
             let index = self.offset + row;
             let y = area.y + 1 + row as u16;
             let base = if index == self.selected {
-                theme.get(if self.focused {
-                    "ui.selection.primary"
-                } else {
-                    "ui.selection"
-                })
+                selected_style
             } else {
-                theme.get("ui.background")
+                bg_style
             };
             surface.set_style(Rect::new(area.x, y, area.width - 1, 1), base);
-            let status = git_status.get(&entry.path).copied().unwrap_or_default();
+            let mut status = git_status
+                .statuses
+                .get(&entry.path)
+                .copied()
+                .unwrap_or_default();
+            if untracked_ancestor_depth.is_some() && !entry.ignored {
+                status.insert(GitStatus::Untracked);
+            }
+            if entry.is_dir
+                && entry.expanded
+                && untracked_ancestor_depth.is_none()
+                && git_status.untracked_dirs.contains(&entry.path)
+            {
+                untracked_ancestor_depth = Some(entry.depth);
+            }
             let label_width = status.label_width(width);
             let show_icon = icons && label_width >= 4;
-            let icon = if show_icon {
-                if entry.is_dir {
-                    self.icons.directory_icon(&entry.path, entry.expanded)
-                } else {
-                    self.icons.file_icon(&entry.path, &loader)
-                }
-            } else {
-                ""
-            };
-            let icon_spacing = if show_icon { " " } else { "" };
             let prefix_width = if show_icon { 2 } else { 0 };
             let indent = (entry.depth * 2).min(label_width.saturating_sub(prefix_width + 1));
-            let label = format!("{}{icon}{icon_spacing}{}", " ".repeat(indent), entry.name);
             let foreground = status
                 .iter()
                 .next()
-                .and_then(|status| status.foreground(theme));
-            let mut style = base.patch(theme.get(if entry.is_dir {
-                "ui.text.directory"
-            } else {
-                "ui.text"
-            }));
+                .and_then(|status| git_colors[status as usize]);
+            let mut style = base.patch(if entry.is_dir { dir_style } else { text_style });
             // Preserve directory identity and selection backgrounds while coloring changed files.
             if !entry.is_dir {
                 style.fg = foreground.or(style.fg);
             }
             if entry.ignored {
-                style = style.patch(
-                    theme
-                        .try_get_exact("ui.file-explorer.ignored")
-                        .unwrap_or_else(|| theme.get("ui.text.inactive")),
-                );
+                style = style.patch(ignored_style);
                 style.bg = base.bg;
             }
-            surface.set_stringn(area.x, y, &label, label_width, style);
-            status.render(area.right() - 1, y, surface, theme, style);
+            let mut x = area.x + indent as u16;
+            let mut rem = label_width.saturating_sub(indent);
+            if show_icon && rem > 0 {
+                let glyph = entry.icon[usize::from(entry.expanded)];
+                let icon_str = glyph.encode_utf8(&mut icon_buf);
+                surface.set_grapheme(x, y, icon_str, 1, style);
+                x += 2;
+                rem = rem.saturating_sub(2);
+            }
+            if rem > 0 {
+                surface.set_stringn(x, y, &entry.name, rem, style);
+            }
+            status.render(area.right() - 1, y, surface, &git_colors, style);
         }
         if self.entries.is_empty() && area.height > 1 {
             surface.set_stringn(
@@ -832,15 +1243,21 @@ impl FileExplorer {
             );
         }
         for y in area.y..area.bottom() {
-            surface.set_stringn(area.right() - 1, y, "│", 1, theme.get("ui.window"));
+            surface.set_grapheme(area.right() - 1, y, "│", 1, window_style);
         }
         if self.entries.len() > height && height > 0 {
             let thumb_height = (height * height).div_ceil(self.entries.len());
             let thumb_top = (height - thumb_height) * self.offset / (self.entries.len() - height);
-            let style = theme.get("ui.window").patch(theme.get("ui.menu.scroll"));
+            let style = window_style.patch(theme.get("ui.menu.scroll"));
             for row in thumb_top..thumb_top + thumb_height {
-                surface.set_stringn(area.right() - 1, area.y + 1 + row as u16, "▐", 1, style);
+                surface.set_grapheme(area.right() - 1, area.y + 1 + row as u16, "▐", 1, style);
             }
         }
+    }
+}
+
+impl Drop for FileExplorer {
+    fn drop(&mut self) {
+        self.git_status_cancel.store(true, Ordering::Relaxed);
     }
 }

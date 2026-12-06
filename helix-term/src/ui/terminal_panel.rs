@@ -14,6 +14,8 @@ use crate::compositor::{Component, Context, Event, EventResult};
 struct Session {
     id: TerminalId,
     directory: PathBuf,
+    label: String,
+    label_width: usize,
     terminal: Terminal,
 }
 
@@ -41,6 +43,15 @@ impl TerminalPanel {
             .map(|session| &mut session.terminal)
     }
 
+    fn sync_displayed(&self) {
+        let shown = self.is_visible();
+        for session in &self.sessions {
+            session
+                .terminal
+                .set_displayed(shown && Some(session.id) == self.active);
+        }
+    }
+
     pub fn remove(&mut self, id: TerminalId) {
         let Some(index) = self.sessions.iter().position(|session| session.id == id) else {
             return;
@@ -54,6 +65,8 @@ impl TerminalPanel {
         }
         if self.sessions.is_empty() {
             self.hide();
+        } else {
+            self.sync_displayed();
         }
     }
 
@@ -61,6 +74,7 @@ impl TerminalPanel {
         self.visible = false;
         self.focused = false;
         self.dragging = false;
+        self.sync_displayed();
     }
 
     pub fn is_visible(&self) -> bool {
@@ -75,6 +89,7 @@ impl TerminalPanel {
         self.viewport = viewport;
         if !self.visible || viewport.height < 7 || viewport.width < 12 {
             self.area = Rect::default();
+            self.sync_displayed();
             return viewport;
         }
         // Reserve the global statusline below the panel. The panel header shares
@@ -85,6 +100,7 @@ impl TerminalPanel {
             .unwrap_or((viewport.height / 3).max(5))
             .clamp(3, content.height - 3);
         self.area = Rect::new(content.x, content.bottom() - height, content.width, height);
+        self.sync_displayed();
         content.clip_bottom(height - 1)
     }
 
@@ -116,13 +132,22 @@ impl TerminalPanel {
             }
         };
         self.next_id += 1;
+        let name = directory
+            .file_name()
+            .unwrap_or(directory.as_os_str())
+            .to_string_lossy();
+        let label = format!(" {}:{} ", id.0 + 1, name);
+        let label_width = label.width();
         self.sessions.push(Session {
             id,
             directory: directory.to_path_buf(),
+            label,
+            label_width,
             terminal,
         });
         self.active = Some(id);
         self.focused = true;
+        self.sync_displayed();
         Ok(())
     }
 
@@ -139,6 +164,7 @@ impl TerminalPanel {
         } else {
             self.visible = true;
             self.focused = true;
+            self.sync_displayed();
         }
         Ok(())
     }
@@ -196,6 +222,9 @@ impl Component for TerminalPanel {
                     self.focused = true;
                 }
                 if mouse.row == self.area.y {
+                    if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_)) {
+                        return EventResult::Ignored(None);
+                    }
                     if matches!(
                         mouse.kind,
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -211,6 +240,7 @@ impl Component for TerminalPanel {
                                 (index + 1).min(self.sessions.len() - 1)
                             };
                             self.active = Some(self.sessions[index].id);
+                            self.sync_displayed();
                         }
                     }
                     if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -238,6 +268,7 @@ impl Component for TerminalPanel {
                                     mouse.column >= area.x && mouse.column < area.right()
                                 }) {
                                     self.active = Some(*id);
+                                    self.sync_displayed();
                                 } else {
                                     self.dragging = true;
                                 }
@@ -287,45 +318,34 @@ impl Component for TerminalPanel {
                 style,
             )
             .0;
-        let labels: Vec<_> = self
-            .sessions
-            .iter()
-            .map(|session| {
-                let name = session
-                    .directory
-                    .file_name()
-                    .unwrap_or(session.directory.as_os_str())
-                    .to_string_lossy();
-                format!(" {}:{} ", session.id.0 + 1, name)
-            })
-            .collect();
+        let selected_style = cx.editor.theme.get("ui.menu.selected");
         let mut start = self
             .sessions
             .iter()
             .position(|session| Some(session.id) == self.active)
             .unwrap_or(0);
-        let mut used = labels
+        let available = usize::from(controls.saturating_sub(x));
+        let mut used = self
+            .sessions
             .get(start)
-            .map_or(0, |label| label.width())
-            .min(usize::from(controls.saturating_sub(x)));
-        while start > 0
-            && used + labels[start - 1].width() <= usize::from(controls.saturating_sub(x))
-        {
+            .map_or(0, |session| session.label_width)
+            .min(available);
+        while start > 0 && used + self.sessions[start - 1].label_width <= available {
             start -= 1;
-            used += labels[start].width();
+            used += self.sessions[start].label_width;
         }
-        for (session, label) in self.sessions.iter().zip(&labels).skip(start) {
+        for session in self.sessions.iter().skip(start) {
             if x >= controls {
                 break;
             }
-            let width = label.width().min(usize::from(controls - x)) as u16;
+            let width = session.label_width.min(usize::from(controls - x)) as u16;
             let tab_style = if Some(session.id) == self.active {
-                cx.editor.theme.get("ui.menu.selected")
+                selected_style
             } else {
                 style
             };
             let end = surface
-                .set_stringn(x, header.y, label, usize::from(width), tab_style)
+                .set_stringn(x, header.y, &session.label, usize::from(width), tab_style)
                 .0;
             self.tabs
                 .push((Rect::new(x, header.y, end - x, 1), session.id));

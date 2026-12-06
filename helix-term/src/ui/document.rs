@@ -456,6 +456,20 @@ impl<'a> TextRenderer<'a> {
         }
     }
 
+    pub fn set_grapheme(&mut self, x: u16, y: u16, grapheme: &str, width: usize, style: Style) {
+        if let Some(y) = self.surface_row(y) {
+            self.surface.set_grapheme(x, y, grapheme, width, style);
+        }
+    }
+
+    pub fn set_spaces(&mut self, x: u16, y: u16, count: usize, style: Style) {
+        if let Some(y) = self.surface_row(y) {
+            for dx in 0..count {
+                self.surface.set_grapheme(x + dx as u16, y, " ", 1, style);
+            }
+        }
+    }
+
     /// Sets the style of an area **within the text viewport* this accounts
     /// both for the renderers vertical offset and its viewport
     pub fn set_style(&mut self, mut area: Rect, style: Style) {

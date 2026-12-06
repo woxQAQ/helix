@@ -36,6 +36,7 @@ enum MenuPress {
 pub(super) struct ContextMenu {
     position: Position,
     items: Vec<MenuItem>,
+    max_label_width: usize,
     selected: usize,
     press: Option<MenuPress>,
     offset: usize,
@@ -46,9 +47,15 @@ impl ContextMenu {
     pub const ID: &'static str = "context-menu";
 
     pub fn new(position: Position, items: Vec<MenuItem>) -> Self {
+        let max_label_width = items
+            .iter()
+            .map(|item| item.label.width())
+            .max()
+            .unwrap_or(0);
         Self {
             position,
             items,
+            max_label_width,
             selected: 0,
             press: None,
             offset: 0,
@@ -98,13 +105,20 @@ impl Component for ContextMenu {
                 .filter(|&index| index < self.items.len());
                 match mouse.kind {
                     MouseEventKind::Down(_) if !inside => self.press = Some(MenuPress::Outside),
-                    MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Moved => {
+                    MouseEventKind::Moved => {
+                        if let Some(index) = hovered {
+                            if self.selected != index {
+                                self.selected = index;
+                                return EventResult::Consumed(None);
+                            }
+                        }
+                        return EventResult::Ignored(None);
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
                         if let Some(index) = hovered {
                             self.selected = index;
                         }
-                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                            self.press = hovered.map(MenuPress::Item);
-                        }
+                        self.press = hovered.map(MenuPress::Item);
                     }
                     MouseEventKind::Up(button) => match self.press.take() {
                         Some(MenuPress::Outside) => return self.finish(None),
@@ -118,7 +132,7 @@ impl Component for ContextMenu {
                     MouseEventKind::ScrollUp => self.move_selection(-1),
                     MouseEventKind::ScrollDown => self.move_selection(1),
                     MouseEventKind::Down(_) => self.press = None,
-                    _ => {}
+                    _ => return EventResult::Ignored(None),
                 }
             }
             Event::Resize(..) | Event::FocusLost => {
@@ -135,11 +149,7 @@ impl Component for ContextMenu {
 
     fn render(&mut self, viewport: Rect, surface: &mut Buffer, cx: &mut Context) {
         let width = self
-            .items
-            .iter()
-            .map(|item| item.label.width())
-            .max()
-            .unwrap_or(0)
+            .max_label_width
             .saturating_add(4)
             .min(usize::from(viewport.width)) as u16;
         let height = self

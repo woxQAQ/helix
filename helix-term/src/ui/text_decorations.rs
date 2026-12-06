@@ -144,7 +144,7 @@ impl<'a> DecorationManager<'a> {
 }
 
 pub(super) struct ReviewComments<'a> {
-    pub annotations: helix_view::review::ReviewAnnotations<'a>,
+    pub annotations: helix_view::review::ReviewAnnotations,
     pub selected: Option<(usize, usize)>,
     pub caret_col: Option<usize>,
     pub has_guide_column: bool,

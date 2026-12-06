@@ -1,27 +1,67 @@
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::{Arc, LazyLock},
-};
+use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};
 
 use anyhow::{bail, Context};
 use helix_core::{syntax::Loader, unicode::width::UnicodeWidthStr};
 use serde::Deserialize;
 
-static DEFAULT_THEME: LazyLock<Arc<IconTheme>> = LazyLock::new(|| {
-    let theme = IconTheme::parse(include_str!("../../../runtime/icons.toml"))
-        .expect("invalid built-in icon theme");
-    theme
-        .validate()
-        .expect("invalid built-in icon associations");
-    Arc::new(theme)
-});
+mod builtin {
+    include!(concat!(env!("OUT_DIR"), "/builtin_icons.rs"));
+}
+
+fn lookup_str<'a>(table: &'a [(&'a str, &'a str)], key: &str) -> Option<&'a str> {
+    table
+        .binary_search_by_key(&key, |&(k, _)| k)
+        .ok()
+        .map(|i| table[i].1)
+}
+
+fn lookup_glyph(id: &str) -> Option<char> {
+    builtin::BUILTIN_FILE_ICONS
+        .binary_search_by_key(&id, |&(k, _)| k)
+        .ok()
+        .map(|i| builtin::BUILTIN_FILE_ICONS[i].1)
+}
+
+fn lookup_named_dir(name: &str, expanded: bool) -> Option<&'static str> {
+    let idx = builtin::BUILTIN_NAMED_DIRECTORIES
+        .binary_search_by_key(&name, |&(k, _)| k)
+        .ok()?;
+    let (collapsed, expanded_id) = builtin::BUILTIN_NAMED_DIRECTORIES[idx].1;
+    if expanded {
+        expanded_id
+    } else {
+        collapsed
+    }
+}
+
+fn ascii_lowercase(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
 
 /// Associations resolve to icon IDs so glyph overrides apply to every use of an icon.
-#[derive(Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// Built-in associations live in static compile-time tables; only user overrides allocate.
+#[derive(Default)]
 pub(super) struct IconTheme {
+    overrides: Option<IconOverrides>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawIconOverrides {
     file_icons: HashMap<String, String>,
+    file_stems: HashMap<String, String>,
+    file_suffixes: HashMap<String, String>,
+    language_icons: HashMap<String, String>,
+    directory_icons: DirectoryIcons,
+    named_directory_icons: HashMap<String, DirectoryIcons>,
+}
+
+struct IconOverrides {
+    file_icons: HashMap<String, char>,
     file_stems: HashMap<String, String>,
     file_suffixes: HashMap<String, String>,
     language_icons: HashMap<String, String>,
@@ -44,141 +84,152 @@ impl DirectoryIcons {
             self.collapsed.as_deref()
         }
     }
-
-    fn extend(&mut self, overrides: Self) {
-        if overrides.collapsed.is_some() {
-            self.collapsed = overrides.collapsed;
-        }
-        if overrides.expanded.is_some() {
-            self.expanded = overrides.expanded;
-        }
-    }
 }
 
 impl IconTheme {
+    pub(super) fn builtin() -> Arc<Self> {
+        Arc::new(Self { overrides: None })
+    }
+
     /// Load a user overlay once when the sidebar opens. Invalid overlays leave defaults intact.
     pub(super) fn load(path: &Path) -> Arc<Self> {
         let source = match std::fs::read_to_string(path) {
             Ok(source) => source,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DEFAULT_THEME.clone(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::builtin(),
             Err(err) => {
                 log::warn!("failed to read icon theme {}: {err}", path.display());
-                return DEFAULT_THEME.clone();
+                return Self::builtin();
             }
         };
-        match Self::parse(&source).and_then(|overrides| {
-            let mut theme = (**DEFAULT_THEME).clone();
-            theme.file_icons.extend(overrides.file_icons);
-            theme.file_stems.extend(overrides.file_stems);
-            theme.file_suffixes.extend(overrides.file_suffixes);
-            theme.language_icons.extend(overrides.language_icons);
-            theme.directory_icons.extend(overrides.directory_icons);
-            for (name, icons) in overrides.named_directory_icons {
-                theme
-                    .named_directory_icons
-                    .entry(name)
-                    .or_default()
-                    .extend(icons);
-            }
-            theme.validate()?;
-            Ok(theme)
-        }) {
-            Ok(theme) => Arc::new(theme),
+        match Self::parse_and_validate(&source) {
+            Ok(overrides) => Arc::new(Self {
+                overrides: Some(overrides),
+            }),
             Err(err) => {
                 log::warn!("failed to load icon theme {}: {err:#}", path.display());
-                DEFAULT_THEME.clone()
+                Self::builtin()
             }
         }
     }
 
-    fn parse(source: &str) -> anyhow::Result<Self> {
-        fn normalize<T>(map: &mut HashMap<String, T>) -> anyhow::Result<()> {
-            let mut normalized = HashMap::new();
-            for (key, value) in map.drain() {
+    fn parse_and_validate(source: &str) -> anyhow::Result<IconOverrides> {
+        fn normalize<T>(map: HashMap<String, T>) -> anyhow::Result<HashMap<String, T>> {
+            let mut normalized = HashMap::with_capacity(map.len());
+            for (key, value) in map {
                 let key = key.to_ascii_lowercase();
-                if normalized.insert(key.clone(), value).is_some() {
+                if normalized.contains_key(&key) {
                     bail!("duplicate icon association {key:?} (names are case-insensitive)");
                 }
+                normalized.insert(key, value);
             }
-            *map = normalized;
-            Ok(())
+            Ok(normalized)
         }
-        let mut theme: Self = toml::from_str(source).context("invalid icon theme TOML")?;
-        normalize(&mut theme.file_stems)?;
-        normalize(&mut theme.file_suffixes)?;
-        normalize(&mut theme.named_directory_icons)?;
-        Ok(theme)
-    }
 
-    fn validate(&self) -> anyhow::Result<()> {
-        for (id, glyph) in &self.file_icons {
-            if glyph.chars().count() != 1
-                || glyph.width() != 1
-                || glyph.chars().any(char::is_control)
-            {
+        let raw: RawIconOverrides = toml::from_str(source).context("invalid icon theme TOML")?;
+        let mut file_icons = HashMap::with_capacity(raw.file_icons.len());
+        for (id, glyph) in raw.file_icons {
+            let mut chars = glyph.chars();
+            let Some(ch) = chars.next() else {
+                bail!("icon {id:?} must be a single glyph occupying one terminal column");
+            };
+            if chars.next().is_some() || glyph.width() != 1 || ch.is_control() {
                 bail!("icon {id:?} must be a single glyph occupying one terminal column");
             }
+            file_icons.insert(id, ch);
         }
+        let file_stems = normalize(raw.file_stems)?;
+        let file_suffixes = normalize(raw.file_suffixes)?;
+        let named_directory_icons = normalize(raw.named_directory_icons)?;
+
         let check = |id: &str| -> anyhow::Result<()> {
-            if !self.file_icons.contains_key(id) {
+            if !file_icons.contains_key(id) && lookup_glyph(id).is_none() {
                 bail!("unknown icon ID {id:?}");
             }
             Ok(())
         };
-        check("default")?;
-        for id in self
-            .file_stems
+        for id in file_stems
             .values()
-            .chain(self.file_suffixes.values())
-            .chain(self.language_icons.values())
+            .chain(file_suffixes.values())
+            .chain(raw.language_icons.values())
         {
             check(id)?;
         }
         for icons in
-            std::iter::once(&self.directory_icons).chain(self.named_directory_icons.values())
+            std::iter::once(&raw.directory_icons).chain(named_directory_icons.values())
         {
             for id in [&icons.collapsed, &icons.expanded].into_iter().flatten() {
                 check(id)?;
             }
         }
-        if self.directory_icons.collapsed.is_none() || self.directory_icons.expanded.is_none() {
-            bail!("generic directory icons must define collapsed and expanded states");
+
+        Ok(IconOverrides {
+            file_icons,
+            file_stems,
+            file_suffixes,
+            language_icons: raw.language_icons,
+            directory_icons: raw.directory_icons,
+            named_directory_icons,
+        })
+    }
+
+    fn resolve_glyph(&self, id: &str) -> char {
+        if let Some(overrides) = &self.overrides {
+            if let Some(&glyph) = overrides.file_icons.get(id) {
+                return glyph;
+            }
         }
-        Ok(())
+        lookup_glyph(id).expect("validated icon ID")
     }
 
-    pub(super) fn directory_icon(&self, path: &Path, expanded: bool) -> &str {
-        let name = path
+    pub(super) fn directory_icon(&self, path: &Path, expanded: bool) -> char {
+        let raw_name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+            .unwrap_or_default();
+        let name = ascii_lowercase(raw_name);
         let id = self
-            .named_directory_icons
-            .get(&name)
+            .overrides
+            .as_ref()
+            .and_then(|o| o.named_directory_icons.get(name.as_ref()))
             .and_then(|icons| icons.get(expanded))
-            .or_else(|| self.directory_icons.get(expanded))
-            .expect("validated generic directory icon");
-        &self.file_icons[id]
+            .or_else(|| lookup_named_dir(name.as_ref(), expanded))
+            .or_else(|| {
+                self.overrides
+                    .as_ref()
+                    .and_then(|o| o.directory_icons.get(expanded))
+            })
+            .unwrap_or(if expanded {
+                builtin::BUILTIN_DIR_EXPANDED
+            } else {
+                builtin::BUILTIN_DIR_COLLAPSED
+            });
+        self.resolve_glyph(id)
     }
 
-    pub(super) fn file_icon(&self, path: &Path, loader: &Loader) -> &str {
-        let name = path
+    pub(super) fn file_icon(&self, path: &Path, loader: &Loader) -> char {
+        let raw_name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let lookup = |candidate: &str| {
-            self.file_stems
-                .get(candidate)
-                .or_else(|| self.file_suffixes.get(candidate))
+            .unwrap_or_default();
+        let name = ascii_lowercase(raw_name);
+        let lookup_stem = |candidate: &str| -> Option<&str> {
+            self.overrides
+                .as_ref()
+                .and_then(|o| o.file_stems.get(candidate).map(String::as_str))
+                .or_else(|| lookup_str(builtin::BUILTIN_FILE_STEMS, candidate))
+        };
+        let lookup_suffix = |candidate: &str| -> Option<&str> {
+            self.overrides
+                .as_ref()
+                .and_then(|o| o.file_suffixes.get(candidate).map(String::as_str))
+                .or_else(|| lookup_str(builtin::BUILTIN_FILE_SUFFIXES, candidate))
         };
         // Try the full name, then successively shorter compound suffixes.
         // This lets a rule for stories.tsx take precedence over tsx.
-        let mut candidate = name.as_str();
+        let mut candidate = name.as_ref();
         loop {
-            if let Some(id) = lookup(candidate) {
-                return &self.file_icons[id];
+            if let Some(id) = lookup_stem(candidate).or_else(|| lookup_suffix(candidate)) {
+                return self.resolve_glyph(id);
             }
             match candidate.split_once('.') {
                 Some((_, suffix)) => candidate = suffix,
@@ -187,20 +238,23 @@ impl IconTheme {
         }
         // Preserve named-file associations for variants such as Dockerfile.prod.
         if let Some((stem, _)) = name.split_once('.') {
-            if let Some(id) = self.file_stems.get(stem) {
-                return &self.file_icons[id];
+            if let Some(id) = lookup_stem(stem) {
+                return self.resolve_glyph(id);
             }
         }
         // Language detection covers custom file-types from languages.toml.
         if let Some(language) = loader.language_for_filename(path) {
             let language = loader.language(language);
-            if let Some(id) = self
-                .language_icons
-                .get(language.config().language_id.as_str())
-            {
-                return &self.file_icons[id];
+            let lang_id = language.config().language_id.as_str();
+            let id = self
+                .overrides
+                .as_ref()
+                .and_then(|o| o.language_icons.get(lang_id).map(String::as_str))
+                .or_else(|| lookup_str(builtin::BUILTIN_LANGUAGE_ICONS, lang_id));
+            if let Some(id) = id {
+                return self.resolve_glyph(id);
             }
         }
-        &self.file_icons["default"]
+        self.resolve_glyph("default")
     }
 }

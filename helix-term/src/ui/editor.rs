@@ -52,6 +52,8 @@ pub struct EditorView {
     file_explorer: Option<FileExplorer>,
     bufferline_area: Rect,
     bufferline_tabs: Vec<(Rect, DocumentId)>,
+    bufferline_labels: Vec<(DocumentId, Option<PathBuf>, String)>,
+    bufferline_scratch: String,
     terminal_statusline: Rect,
     terminal_panel: TerminalPanel,
 }
@@ -130,6 +132,8 @@ impl EditorView {
             file_explorer: None,
             bufferline_area: Rect::default(),
             bufferline_tabs: Vec::new(),
+            bufferline_labels: Vec::new(),
+            bufferline_scratch: String::new(),
             terminal_statusline: Rect::default(),
             terminal_panel: TerminalPanel::default(),
         }
@@ -137,6 +141,25 @@ impl EditorView {
 
     pub(crate) fn file_explorer_root(&self) -> Option<&std::path::Path> {
         self.file_explorer.as_ref().map(FileExplorer::root)
+    }
+
+    pub(crate) fn file_explorer_refresh_request(
+        &self,
+        editor: &Editor,
+    ) -> Option<super::file_explorer::RefreshRequest> {
+        self.file_explorer
+            .as_ref()
+            .map(|explorer| explorer.snapshot_request(editor))
+    }
+
+    pub(crate) fn apply_file_explorer_snapshot(
+        &mut self,
+        snapshot: super::file_explorer::RefreshSnapshot,
+        editor: &Editor,
+    ) {
+        if let Some(explorer) = &mut self.file_explorer {
+            explorer.apply_snapshot(snapshot, editor);
+        }
     }
 
     pub(crate) fn refresh_file_explorer(&mut self, editor: &mut Editor) {
@@ -823,11 +846,74 @@ impl EditorView {
         Some(OverlayHighlights::Homogeneous { highlight, ranges })
     }
 
+    fn refresh_bufferline_labels(&mut self, editor: &Editor) {
+        if editor.documents.len() == self.bufferline_labels.len()
+            && editor
+                .documents()
+                .zip(&self.bufferline_labels)
+                .all(|(doc, (id, path, _))| doc.id() == *id && doc.path() == path.as_deref())
+        {
+            return;
+        }
+        // Group open document paths by basename so only buffers sharing a filename
+        // run suffix-component disambiguation, avoiding O(D^2) work per frame.
+        let mut by_name: std::collections::HashMap<&std::ffi::OsStr, Vec<&std::path::Path>> =
+            std::collections::HashMap::new();
+        for doc in editor.documents() {
+            if let Some(path) = doc.path() {
+                if let Some(name) = path.file_name() {
+                    by_name.entry(name).or_default().push(path);
+                }
+            }
+        }
+        self.bufferline_labels.clear();
+        for doc in editor.documents() {
+            let label = match doc.path() {
+                None => SCRATCH_BUFFER_NAME.to_owned(),
+                Some(path) => {
+                    let peers = path.file_name().and_then(|name| by_name.get(name));
+                    let components = peers
+                        .map(|group| {
+                            group
+                                .iter()
+                                .filter(|&&other| other != path)
+                                .map(|other| {
+                                    path.components()
+                                        .rev()
+                                        .zip(other.components().rev())
+                                        .take_while(|(left, right)| left == right)
+                                        .count()
+                                        + 1
+                                })
+                                .max()
+                                .unwrap_or(1)
+                        })
+                        .unwrap_or(1);
+                    if components == 1 {
+                        path.file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        let total = path.components().count();
+                        let label_path: PathBuf = path
+                            .components()
+                            .skip(total.saturating_sub(components))
+                            .collect();
+                        label_path.to_string_lossy().into_owned()
+                    }
+                }
+            };
+            self.bufferline_labels
+                .push((doc.id(), doc.path().map(ToOwned::to_owned), label));
+        }
+    }
+
     /// Render bufferline at the top
     pub fn render_bufferline(&mut self, editor: &Editor, viewport: Rect, surface: &mut Surface) {
         self.bufferline_area = viewport;
         self.bufferline_tabs.clear();
-        let scratch = PathBuf::from(SCRATCH_BUFFER_NAME); // default filename to use for scratch buffer
+        self.refresh_bufferline_labels(editor);
         surface.clear_with(
             viewport,
             editor
@@ -848,41 +934,31 @@ impl EditorView {
 
         let mut x = viewport.x;
         let current_doc = view!(editor).doc;
-        let paths: Vec<_> = editor.documents().filter_map(Document::path).collect();
 
-        for doc in editor.documents() {
-            let path = doc.path().unwrap_or(&scratch);
-            // Include enough trailing components to distinguish this file from every other buffer.
-            let components = paths
-                .iter()
-                .filter(|&&other| other != path)
-                .map(|other| {
-                    path.components()
-                        .rev()
-                        .zip(other.components().rev())
-                        .take_while(|(left, right)| left == right)
-                        .count()
-                        + 1
-                })
-                .max()
-                .unwrap_or(1);
-            let label: PathBuf = path
-                .components()
-                .skip(path.components().count().saturating_sub(components))
-                .collect();
-            let fname = label.to_string_lossy();
-
+        for (doc, (_, _, fname)) in editor.documents().zip(&self.bufferline_labels) {
             let style = if current_doc == doc.id() {
                 bufferline_active
             } else {
                 bufferline_inactive
             };
 
-            let text = format!(" {}{} ", fname, if doc.is_modified() { "[+]" } else { "" });
+            self.bufferline_scratch.clear();
+            self.bufferline_scratch.push(' ');
+            self.bufferline_scratch.push_str(fname);
+            if doc.is_modified() {
+                self.bufferline_scratch.push_str("[+]");
+            }
+            self.bufferline_scratch.push(' ');
             let rem_width = viewport.right().saturating_sub(x);
             let start = x;
             x = surface
-                .set_stringn(x, viewport.y, &text, rem_width as usize, style)
+                .set_stringn(
+                    x,
+                    viewport.y,
+                    &self.bufferline_scratch,
+                    rem_width as usize,
+                    style,
+                )
                 .0;
             self.bufferline_tabs
                 .push((Rect::new(start, viewport.y, x - start, 1), doc.id()));
@@ -2029,24 +2105,32 @@ impl EditorView {
                     {
                         return;
                     }
-                    let result = std::fs::symlink_metadata(&path).and_then(|metadata| {
-                        if metadata.is_dir() {
-                            std::fs::remove_dir_all(&path)
-                        } else {
-                            std::fs::remove_file(&path)
-                        }
-                    });
-                    if let Err(err) = result {
-                        cx.editor.set_error(format!(
-                            "File explorer: failed to delete {}: {err}",
-                            path.display()
-                        ));
-                        return;
-                    }
-                    crate::job::dispatch_blocking(|editor, compositor| {
-                        if let Some(view) = compositor.find::<EditorView>() {
-                            view.refresh_file_explorer(editor);
-                        }
+                    let path = path.clone();
+                    cx.jobs.callback(async move {
+                        let deleted = path.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            std::fs::symlink_metadata(&deleted).and_then(|metadata| {
+                                if metadata.is_dir() {
+                                    std::fs::remove_dir_all(&deleted)
+                                } else {
+                                    std::fs::remove_file(&deleted)
+                                }
+                            })
+                        })
+                        .await?;
+                        Ok(crate::job::Callback::EditorCompositor(Box::new(
+                            move |editor, compositor| match result {
+                                Ok(()) => {
+                                    if let Some(view) = compositor.find::<EditorView>() {
+                                        view.refresh_file_explorer(editor);
+                                    }
+                                }
+                                Err(err) => editor.set_error(format!(
+                                    "File explorer: failed to delete {}: {err}",
+                                    path.display()
+                                )),
+                            },
+                        )))
                     });
                 },
             );

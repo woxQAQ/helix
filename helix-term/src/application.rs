@@ -257,6 +257,7 @@ impl Application {
         ])
         .context("build signal handler")?;
 
+        let file_watcher = crate::file_watcher::FileWatcher::new(editor.diff_providers.clone());
         let app = Self {
             compositor,
             terminal,
@@ -266,7 +267,7 @@ impl Application {
             jobs,
             lsp_progress: LspProgressMap::new(),
             theme_mode,
-            file_watcher: crate::file_watcher::FileWatcher::new(),
+            file_watcher,
         };
 
         Ok(app)
@@ -343,7 +344,7 @@ impl Application {
                     self.handle_terminal_events(event).await;
                 }
                 Some(()) = self.file_watcher.next() => {
-                    self.file_watcher.refresh(&self.editor, &mut self.jobs);
+                    self.file_watcher.refresh(&self.editor, &mut self.compositor, &mut self.jobs);
                 }
                 Some(callback) = self.jobs.callbacks.recv() => {
                     if let Some(job) = self.jobs.handle_callback(&mut self.editor, &mut self.compositor, Ok(Some(callback))) {

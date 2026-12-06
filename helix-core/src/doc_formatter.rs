@@ -272,7 +272,7 @@ impl<'t> DocumentFormatter<'t> {
                 (grapheme.into(), GraphemeSource::VirtualText { highlight })
             } else if let Some(fold) = self
                 .annotations
-                .fold_at(char_pos)
+                .next_fold_at(char_pos)
                 .filter(|_| char_pos < self.text.len_chars())
             {
                 let end = fold.end.min(self.text.len_chars());

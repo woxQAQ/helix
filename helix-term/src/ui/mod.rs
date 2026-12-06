@@ -211,18 +211,23 @@ pub fn raw_regex_prompt(
 
 /// We want to exclude files that the editor can't handle yet
 fn get_excluded_types() -> ignore::types::Types {
-    use ignore::types::TypesBuilder;
-    let mut type_builder = TypesBuilder::new();
-    type_builder
-        .add(
-            "compressed",
-            "*.{zip,gz,bz2,zst,lzo,sz,tgz,tbz2,lz,lz4,lzma,lzo,z,Z,xz,7z,rar,cab}",
-        )
-        .expect("Invalid type definition");
-    type_builder.negate("all");
-    type_builder
-        .build()
-        .expect("failed to build excluded_types")
+    static EXCLUDED_TYPES: std::sync::OnceLock<ignore::types::Types> = std::sync::OnceLock::new();
+    EXCLUDED_TYPES
+        .get_or_init(|| {
+            use ignore::types::TypesBuilder;
+            let mut type_builder = TypesBuilder::new();
+            type_builder
+                .add(
+                    "compressed",
+                    "*.{zip,gz,bz2,zst,lzo,sz,tgz,tbz2,lz,lz4,lzma,lzo,z,Z,xz,7z,rar,cab}",
+                )
+                .expect("Invalid type definition");
+            type_builder.negate("all");
+            type_builder
+                .build()
+                .expect("failed to build excluded_types")
+        })
+        .clone()
 }
 
 #[derive(Debug)]

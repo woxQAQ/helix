@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use arc_swap::ArcSwap;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{atomic::AtomicBool, Arc},
 };
 
 #[cfg(feature = "git")]
@@ -19,6 +19,13 @@ pub use diff::{DiffHandle, Hunk};
 mod status;
 
 pub use status::FileChange;
+
+/// Pre-fetched VCS state for one document, produced in a single batched repository pass.
+#[derive(Default, Clone)]
+pub struct DocumentSnapshot {
+    pub diff_base: Option<Vec<u8>>,
+    pub head_name: Option<Box<str>>,
+}
 
 /// Contains all active diff providers. Diff providers are compiled in via features. Currently
 /// only `git` is supported.
@@ -71,12 +78,30 @@ impl DiffProviderRegistry {
         })
     }
 
+    /// Batch-read diff bases and HEAD names across multiple documents, reusing opened repositories.
+    pub fn snapshot_documents(&self, docs: &[(PathBuf, bool)]) -> Vec<DocumentSnapshot> {
+        #[cfg(feature = "git")]
+        if self
+            .providers
+            .iter()
+            .any(|provider| matches!(provider, DiffProvider::Git))
+        {
+            return git::snapshot_documents(docs);
+        }
+        vec![DocumentSnapshot::default(); docs.len()]
+    }
+
     /// Collect staged and working-tree changes off the UI thread.
     /// Returns `None` when no provider can read the repository.
-    pub async fn file_statuses(self, cwd: PathBuf, trust_full: bool) -> Option<Vec<FileChange>> {
+    pub async fn file_statuses(
+        self,
+        cwd: PathBuf,
+        trust_full: bool,
+        should_interrupt: Arc<AtomicBool>,
+    ) -> Option<Vec<FileChange>> {
         tokio::task::spawn_blocking(move || {
             self.providers.iter().find_map(|provider| {
-                match provider.file_statuses(&cwd, trust_full) {
+                match provider.file_statuses(&cwd, trust_full, should_interrupt.clone()) {
                     Ok(changes) => Some(changes),
                     Err(err) => {
                         log::debug!(
@@ -159,10 +184,15 @@ impl DiffProvider {
         }
     }
 
-    fn file_statuses(&self, cwd: &Path, trust_full: bool) -> Result<Vec<FileChange>> {
+    fn file_statuses(
+        &self,
+        cwd: &Path,
+        trust_full: bool,
+        should_interrupt: Arc<AtomicBool>,
+    ) -> Result<Vec<FileChange>> {
         match self {
             #[cfg(feature = "git")]
-            Self::Git => git::file_statuses(cwd, trust_full),
+            Self::Git => git::file_statuses(cwd, trust_full, should_interrupt),
             Self::None => bail!("No diff support compiled in"),
         }
     }

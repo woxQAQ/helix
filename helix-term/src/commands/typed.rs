@@ -3072,16 +3072,15 @@ fn comments_yank(cx: &mut compositor::Context, _: Args, event: PromptEvent) -> a
     if event != PromptEvent::Validate {
         return Ok(());
     }
-    let report = review_session(cx.editor)?.report(cx.editor);
+    let mut report = review_session(cx.editor)?.report(cx.editor);
     ensure!(!report.is_empty(), "No review comments");
     ensure!(
         cx.editor.registers.clipboard_provider_name() != "none",
         "No system clipboard provider configured"
     );
-    // report() terminates every entry with '\n' for stdout; drop it for the clipboard.
-    cx.editor
-        .registers
-        .write('+', vec![report.trim_end_matches('\n').to_owned()])?;
+    // report() terminates every entry with '\n' for stdout; drop it in place for the clipboard.
+    report.truncate(report.trim_end_matches('\n').len());
+    cx.editor.registers.write('+', vec![report])?;
     cx.editor.set_status("Copied review comments");
     Ok(())
 }

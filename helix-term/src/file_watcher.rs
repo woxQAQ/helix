@@ -10,17 +10,29 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
 use crate::{compositor::Compositor, job::Jobs, ui::EditorView};
-use helix_view::{document::from_reader, Editor};
+use helix_view::{
+    document::{diff_base_bytes_digest, from_reader},
+    DocumentId, Editor,
+};
+
+#[derive(Default, Clone, PartialEq, Eq)]
+struct WatchInputs {
+    doc_parents: Vec<PathBuf>,
+    explorer_root: Option<PathBuf>,
+}
 
 pub(crate) struct FileWatcher {
-    roots: Arc<Mutex<HashSet<(PathBuf, bool)>>>,
+    inputs: Arc<Mutex<WatchInputs>>,
     registrations: std::sync::mpsc::SyncSender<()>,
     stopped: Arc<AtomicBool>,
-    directories: HashMap<PathBuf, Vec<(PathBuf, bool)>>,
+    doc_count: usize,
+    doc_paths: Vec<(DocumentId, PathBuf)>,
+    explorer_root: Option<PathBuf>,
     trigger: mpsc::Sender<()>,
     events: mpsc::Receiver<()>,
     worker: tokio::task::JoinHandle<()>,
@@ -29,16 +41,18 @@ pub(crate) struct FileWatcher {
 }
 
 impl FileWatcher {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(diff_providers: helix_vcs::DiffProviderRegistry) -> Self {
         // Both channels are bounded: bursts invalidate a snapshot once, regardless of event count.
         let (trigger, mut raw_events) = mpsc::channel(1);
         let (ready, events) = mpsc::channel(1);
-        let roots = Arc::new(Mutex::new(HashSet::new()));
+        let inputs = Arc::new(Mutex::new(WatchInputs::default()));
         let (registrations, requests) = std::sync::mpsc::sync_channel(1);
         let stopped = Arc::new(AtomicBool::new(false));
-        let registration_roots = roots.clone();
+        let has_recursive_roots = Arc::new(AtomicBool::new(false));
+        let registration_inputs = inputs.clone();
         let registration_stop = stopped.clone();
         let registration_sender = registrations.clone();
+        let registration_recursive = has_recursive_roots.clone();
         let retired = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
         let retired_events = retired.clone();
         let sender = trigger.clone();
@@ -49,26 +63,40 @@ impl FileWatcher {
                     match event {
                         Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => (),
                         Ok(event) => {
-                            if matches!(
+                            let is_remove_or_rename = matches!(
                                 event.kind,
                                 notify::EventKind::Remove(_)
                                     | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
-                            ) {
+                            );
+                            if is_remove_or_rename {
                                 retired_events
                                     .lock()
                                     .unwrap()
                                     .extend(event.paths.iter().cloned());
                             }
-                            // Only directories change the set of watched paths. Re-registering
-                            // for plain file churn is not just wasted work: on macOS the watcher
-                            // is a single FSEvent stream that restarts on every watch change,
-                            // and events are dropped while the stream is down.
-                            if matches!(
-                                event.kind,
-                                notify::EventKind::Create(_)
-                                    | notify::EventKind::Remove(_)
-                                    | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
-                            ) && event.paths.iter().any(|path| path.is_dir())
+                            // Only directories change the set of watched paths, and only when
+                            // recursive subtrees (e.g. git refs or an open explorer) are watched.
+                            // Re-registering for plain file churn wastes work and restarts
+                            // macOS's single FSEvent stream.
+                            if has_recursive_roots.load(Ordering::Relaxed)
+                                && matches!(
+                                    event.kind,
+                                    notify::EventKind::Create(_)
+                                        | notify::EventKind::Remove(_)
+                                        | notify::EventKind::Modify(
+                                            notify::event::ModifyKind::Name(_)
+                                        )
+                                )
+                                && (matches!(
+                                    event.kind,
+                                    notify::EventKind::Create(notify::event::CreateKind::Folder)
+                                        | notify::EventKind::Remove(
+                                            notify::event::RemoveKind::Folder
+                                        )
+                                        | notify::EventKind::Modify(
+                                            notify::event::ModifyKind::Name(_)
+                                        )
+                                ) || event.paths.iter().any(|path| path.is_dir()))
                             {
                                 let _ = registration_sender.try_send(());
                             }
@@ -87,11 +115,35 @@ impl FileWatcher {
                     }
                 };
             let mut watched = HashSet::<PathBuf>::new();
+            // Cache VCS watch-path discovery on the background thread so it never blocks UI ticks.
+            let mut vcs_paths = HashMap::<PathBuf, Vec<(PathBuf, bool)>>::new();
             while requests.recv().is_ok() {
                 if registration_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let roots: HashSet<(PathBuf, bool)> = registration_roots.lock().unwrap().clone();
+                let snapshot = registration_inputs.lock().unwrap().clone();
+                let mut directories: HashSet<PathBuf> =
+                    snapshot.doc_parents.into_iter().collect();
+                if let Some(root) = &snapshot.explorer_root {
+                    directories.insert(root.clone());
+                }
+                vcs_paths.retain(|path, _| directories.contains(path));
+                for directory in &directories {
+                    vcs_paths
+                        .entry(directory.clone())
+                        .or_insert_with(|| diff_providers.watch_paths(directory));
+                }
+                let mut roots: HashSet<(PathBuf, bool)> =
+                    vcs_paths.values().flatten().cloned().collect();
+                // Explicit document parents remain watched even when ignored by the workspace walker.
+                roots.extend(directories.into_iter().map(|path| (path, false)));
+                if let Some(root) = snapshot.explorer_root {
+                    roots.insert((root, true));
+                }
+                registration_recursive.store(
+                    roots.iter().any(|(_, recursive)| *recursive),
+                    Ordering::Relaxed,
+                );
                 let mut desired = HashSet::new();
                 for (root, recursive) in roots {
                     desired.insert(root.clone());
@@ -151,10 +203,12 @@ impl FileWatcher {
             }
         });
         Self {
-            roots,
+            inputs,
             registrations,
             stopped,
-            directories: HashMap::new(),
+            doc_count: usize::MAX,
+            doc_paths: Vec::new(),
+            explorer_root: None,
             trigger,
             events,
             worker,
@@ -172,38 +226,48 @@ impl FileWatcher {
     }
 
     pub(crate) fn update(&mut self, editor: &Editor, compositor: &mut Compositor) {
-        let mut directories: HashSet<_> = editor
-            .documents()
-            .filter_map(|doc| doc.path()?.parent().map(ToOwned::to_owned))
-            .collect();
         let explorer_root = compositor
             .find::<EditorView>()
-            .and_then(|view| view.file_explorer_root())
-            .map(ToOwned::to_owned);
-        if let Some(root) = &explorer_root {
-            directories.insert(root.clone());
+            .and_then(|view| view.file_explorer_root());
+        // Fast path: skip all allocations, locks, and background notifications when the set of
+        // open document paths and explorer root has not changed since the last event-loop tick.
+        if self.doc_count == editor.documents.len()
+            && self.explorer_root.as_deref() == explorer_root
+            && editor
+                .documents()
+                .filter_map(|doc| Some((doc.id(), doc.path()?)))
+                .eq(self.doc_paths.iter().map(|(id, path)| (*id, path.as_path())))
+        {
+            return;
         }
-        self.directories
-            .retain(|path, _| directories.contains(path));
-        for directory in directories {
-            self.directories
-                .entry(directory.clone())
-                .or_insert_with(|| editor.diff_providers.watch_paths(&directory));
-        }
-        let mut desired: HashSet<_> = self.directories.values().flatten().cloned().collect();
-        // Explicit document parents remain watched even when ignored by the workspace walker.
-        desired.extend(self.directories.keys().cloned().map(|path| (path, false)));
-        if let Some(root) = explorer_root {
-            desired.insert((root, true));
-        }
-        let mut roots = self.roots.lock().unwrap();
-        if *roots != desired {
-            *roots = desired;
+        self.doc_count = editor.documents.len();
+        self.doc_paths.clear();
+        self.doc_paths.extend(
+            editor
+                .documents()
+                .filter_map(|doc| Some((doc.id(), doc.path()?.to_owned()))),
+        );
+        self.explorer_root = explorer_root.map(ToOwned::to_owned);
+
+        let mut doc_parents: Vec<PathBuf> = self
+            .doc_paths
+            .iter()
+            .filter_map(|(_, path)| path.parent().map(ToOwned::to_owned))
+            .collect();
+        doc_parents.sort();
+        doc_parents.dedup();
+        let next = WatchInputs {
+            doc_parents,
+            explorer_root: self.explorer_root.clone(),
+        };
+        let mut inputs = self.inputs.lock().unwrap();
+        if *inputs != next {
+            *inputs = next;
             let _ = self.registrations.try_send(());
         }
     }
 
-    pub(crate) fn refresh(&self, editor: &Editor, jobs: &mut Jobs) {
+    pub(crate) fn refresh(&self, editor: &Editor, compositor: &mut Compositor, jobs: &mut Jobs) {
         // Saves publish their own disk state. A subsequent save completion requests another scan.
         if editor.write_count != 0 {
             return;
@@ -212,6 +276,9 @@ impl FileWatcher {
         let latest = self.generation.clone();
         let conflicts = self.conflicts.clone();
         let providers = editor.diff_providers.clone();
+        let explorer_request = compositor
+            .find::<EditorView>()
+            .and_then(|view| view.file_explorer_refresh_request(editor));
         let documents: Vec<_> = editor
             .documents()
             .filter_map(|doc| {
@@ -222,6 +289,8 @@ impl FileWatcher {
                     doc.last_saved_time(),
                     doc.is_modified(),
                     doc.encoding(),
+                    doc.diff_base_digest(),
+                    doc.version_control_head(),
                     editor
                         .workspace_trust
                         .query(
@@ -233,11 +302,40 @@ impl FileWatcher {
             })
             .collect();
         jobs.callback(async move {
-            let snapshots = tokio::task::spawn_blocking(move || {
-                documents
+            let (snapshots, explorer_snapshot) = tokio::task::spawn_blocking(move || {
+                let explorer_snapshot = explorer_request.and_then(|req| match req.run() {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(err) => {
+                        log::debug!("failed to refresh file explorer: {err}");
+                        None
+                    }
+                });
+                let vcs_queries: Vec<(PathBuf, bool)> = documents
+                    .iter()
+                    .map(|(_, path, .., trusted)| (path.clone(), *trusted))
+                    .collect();
+                let vcs_results = providers.snapshot_documents(&vcs_queries);
+                let snapshots = documents
                     .into_iter()
+                    .zip(vcs_results)
                     .map(
-                        |(id, path, version, previous_save, was_modified, encoding, trusted)| {
+                        |(
+                            (
+                                id,
+                                path,
+                                version,
+                                previous_save,
+                                was_modified,
+                                encoding,
+                                prev_digest,
+                                prev_head,
+                                _trusted,
+                            ),
+                            helix_vcs::DocumentSnapshot {
+                                diff_base: base,
+                                head_name: head,
+                            },
+                        )| {
                             let disk = (|| -> anyhow::Result<_> {
                                 let mut file = std::fs::File::open(&path)?;
                                 let before = file.metadata()?.modified()?;
@@ -251,21 +349,44 @@ impl FileWatcher {
                                 );
                                 Ok(Some((text, before)))
                             })();
-                            let base = providers.get_diff_base(&path, trusted);
-                            let head = providers.get_current_head_name(&path, trusted);
+                            let readonly = helix_stdx::faccess::readonly(&path);
+                            let new_digest = base.as_deref().map(diff_base_bytes_digest);
+                            let head_changed =
+                                prev_head.as_deref().map(|h| h.as_ref()) != head.as_deref();
+                            let base_changed = new_digest != prev_digest;
+                            // Decode changed diff bases off the UI thread; skip untouched ones completely.
+                            let vcs_update = if base_changed || head_changed {
+                                let decoded_base = if base_changed {
+                                    base.and_then(|bytes| {
+                                        let digest = new_digest?;
+                                        from_reader(&mut bytes.as_slice(), Some(encoding))
+                                            .ok()
+                                            .map(|(rope, ..)| (rope, digest))
+                                    })
+                                } else {
+                                    None
+                                };
+                                Some((
+                                    base_changed.then_some(decoded_base),
+                                    head.map(|name| Arc::new(ArcSwap::from_pointee(name))),
+                                ))
+                            } else {
+                                None
+                            };
                             (
                                 id,
                                 path,
                                 version,
                                 previous_save,
                                 was_modified,
+                                readonly,
                                 disk,
-                                base,
-                                head,
+                                vcs_update,
                             )
                         },
                     )
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (snapshots, explorer_snapshot)
             })
             .await?;
             Ok(crate::job::Callback::EditorCompositor(Box::new(
@@ -276,8 +397,17 @@ impl FileWatcher {
                     let scrolloff = editor.config().scrolloff;
                     let mut conflicts = conflicts.lock().unwrap();
                     conflicts.retain(|path, _| editor.document_id_by_path(path).is_some());
-                    for (id, path, version, previous_save, was_modified, disk, base, head) in
-                        snapshots
+                    let mut any_changed = false;
+                    for (
+                        id,
+                        path,
+                        version,
+                        previous_save,
+                        was_modified,
+                        readonly,
+                        disk,
+                        vcs_update,
+                    ) in snapshots
                     {
                         let Some(doc) = editor.document_mut(id) else {
                             continue;
@@ -285,8 +415,17 @@ impl FileWatcher {
                         if doc.path() != Some(path.as_path()) {
                             continue;
                         }
-                        doc.refresh_diff_base(base, head);
-                        doc.detect_readonly();
+                        if let Some((base_update, head)) = vcs_update {
+                            any_changed = true;
+                            match base_update {
+                                Some(base) => doc.refresh_diff_base_rope(base, head),
+                                None => doc.set_version_control_head(head),
+                            }
+                        }
+                        if doc.readonly != readonly {
+                            doc.set_readonly(readonly);
+                            any_changed = true;
+                        }
                         if !doc.is_modified() {
                             conflicts.remove(&path);
                         }
@@ -306,6 +445,7 @@ impl FileWatcher {
                                 && doc.text() != &text
                                 && conflicts.insert(path.clone(), saved_time) != Some(saved_time)
                             {
+                                any_changed = true;
                                 editor.set_warning(format!(
                                     "{} changed on disk; unsaved edits preserved",
                                     path.display()
@@ -334,16 +474,22 @@ impl FileWatcher {
                             }
                         }
                         if changed {
+                            any_changed = true;
                             editor
                                 .language_servers
                                 .file_event_handler
                                 .file_changed(path);
                         }
                     }
-                    if let Some(view) = compositor.find::<EditorView>() {
-                        view.refresh_file_explorer(editor);
+                    if let Some(snapshot) = explorer_snapshot {
+                        if let Some(view) = compositor.find::<EditorView>() {
+                            view.apply_file_explorer_snapshot(snapshot, editor);
+                            any_changed = true;
+                        }
                     }
-                    helix_event::request_redraw();
+                    if any_changed {
+                        helix_event::request_redraw();
+                    }
                 },
             )))
         });

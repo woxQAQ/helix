@@ -2,7 +2,10 @@
 use std::{
     io::{Read, Write},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use anyhow::Context as _;
@@ -96,11 +99,29 @@ impl QueryReplies {
 
     /// Scans a chunk of child output and returns the bytes to write back.
     fn feed(&mut self, chunk: &[u8], (rows, cols): (u16, u16)) -> Vec<u8> {
-        let mut data = std::mem::take(&mut self.pending);
-        data.extend_from_slice(chunk);
+        let owned;
+        let data: &[u8] = if self.pending.is_empty() {
+            // Fast path: when there is no carry-over prefix, scan `chunk` in place without
+            // allocating or copying the 8 KB PTY read buffer.
+            if !chunk.contains(&0x1b) {
+                return Vec::new();
+            }
+            chunk
+        } else {
+            let mut buf = std::mem::take(&mut self.pending);
+            buf.extend_from_slice(chunk);
+            owned = buf;
+            &owned
+        };
         let mut replies = Vec::new();
         let mut index = 0;
         while index < data.len() {
+            // All supported queries begin with ESC (0x1b); jump directly to the next ESC.
+            let Some(rel_esc) = data[index..].iter().position(|&b| b == 0x1b) else {
+                index = data.len();
+                break;
+            };
+            index += rel_esc;
             let rest = &data[index..];
             if rest.starts_with(QUERIES[0]) {
                 replies.extend_from_slice(b"\x1b[?1;2c");
@@ -141,7 +162,9 @@ impl QueryReplies {
                 index += 1;
             }
         }
-        self.pending.extend_from_slice(&data[index..]);
+        if index < data.len() {
+            self.pending.extend_from_slice(&data[index..]);
+        }
         replies
     }
 }
@@ -260,10 +283,13 @@ pub(super) struct TerminalId(pub u64);
 pub struct Terminal {
     panel: Option<TerminalId>,
     name: String,
+    floating_title: String,
     master: Box<dyn MasterPty + Send>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     parser: Arc<Mutex<vt100::Parser<CursorReplies>>>,
     input: mpsc::UnboundedSender<Vec<u8>>,
+    displayed: Arc<AtomicBool>,
+    dirty: Arc<AtomicBool>,
     area: Rect,
 }
 
@@ -370,19 +396,41 @@ impl Terminal {
         let screen = parser.clone();
         let replies = input.clone();
         let process_name = name.clone();
+        let floating_title = format!(" {name} · Ctrl-g: close ");
+        let displayed = Arc::new(AtomicBool::new(true));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let task_displayed = displayed.clone();
+        let task_dirty = dirty.clone();
         tokio::spawn(async move {
             let mut queries = QueryReplies::new(background);
-            while let Some(bytes) = output_rx.recv().await {
+            let mut batch = Vec::new();
+            while let Some(first) = output_rx.recv().await {
+                // Drain all queued PTY chunks so bursts process under a single parser lock
+                // and emit at most one redraw notification.
+                batch.clear();
+                batch.push(first);
+                while let Ok(more) = output_rx.try_recv() {
+                    batch.push(more);
+                }
                 let size = {
                     let mut screen = screen.lock();
-                    screen.process(&bytes);
+                    for bytes in &batch {
+                        screen.process(bytes);
+                    }
                     screen.screen().size()
                 };
-                let answer = queries.feed(&bytes, size);
-                if !answer.is_empty() {
-                    replies.send(answer).ok();
+                for bytes in &batch {
+                    let answer = queries.feed(bytes, size);
+                    if !answer.is_empty() {
+                        replies.send(answer).ok();
+                    }
                 }
-                helix_event::request_redraw();
+                if task_displayed.load(Ordering::Relaxed) {
+                    task_dirty.store(false, Ordering::Relaxed);
+                    helix_event::request_redraw();
+                } else {
+                    task_dirty.store(true, Ordering::Relaxed);
+                }
             }
             let result = output.await;
             job::dispatch(move |editor, compositor| {
@@ -424,12 +472,22 @@ impl Terminal {
         Ok(Self {
             panel,
             name,
+            floating_title,
             master: pair.master,
             killer: Some(killer),
             parser,
             input,
+            displayed,
+            dirty,
             area,
         })
+    }
+
+    pub(super) fn set_displayed(&self, visible: bool) {
+        self.displayed.store(visible, Ordering::Relaxed);
+        if visible && self.dirty.swap(false, Ordering::Relaxed) {
+            helix_event::request_redraw();
+        }
     }
 
     pub fn lazygit(
@@ -512,10 +570,33 @@ impl Component for Terminal {
                 self.send(bytes, cx);
             }
             Event::Mouse(mouse) => {
+                let in_bounds = mouse.column >= self.area.x
+                    && mouse.column < self.area.right()
+                    && mouse.row >= self.area.y
+                    && mouse.row < self.area.bottom();
+                if !in_bounds {
+                    return if matches!(
+                        mouse.kind,
+                        MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
+                    ) {
+                        EventResult::Ignored(None)
+                    } else {
+                        EventResult::Consumed(None)
+                    };
+                }
                 let parser = self.parser.lock();
                 let bytes = encode_mouse(mouse, self.area, parser.screen());
                 drop(parser);
+                let has_bytes = !bytes.is_empty();
                 self.send(bytes, cx);
+                if !has_bytes
+                    && matches!(
+                        mouse.kind,
+                        MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
+                    )
+                {
+                    return EventResult::Ignored(None);
+                }
             }
             Event::Resize(_, _) => return EventResult::Ignored(None),
             _ => (),
@@ -571,14 +652,14 @@ impl Terminal {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        for y in outer.top()..outer.bottom() {
-            for x in outer.left()..outer.right() {
-                surface[(x, y)].reset();
-            }
-        }
         if self.panel.is_none() {
+            for y in outer.top()..outer.bottom() {
+                for x in outer.left()..outer.right() {
+                    surface[(x, y)].reset();
+                }
+            }
             Block::bordered()
-                .title(format!(" {} · Ctrl-g: close ", self.name))
+                .title(self.floating_title.as_str())
                 .style(
                     cx.editor
                         .theme
@@ -590,7 +671,8 @@ impl Terminal {
         }
         let parser = self.parser.lock();
         let screen = parser.screen();
-        let mut text = String::new();
+        // Write vt100 cells directly via `set_grapheme` so we reuse vt100's cell segmentation
+        // and wide-character widths instead of re-segmenting and measuring every cell twice.
         for row in 0..inner.height {
             let y = inner.y + row;
             let mut col = 0;
@@ -602,26 +684,16 @@ impl Terminal {
                     col += 1;
                     continue;
                 }
-                // Full-screen children such as lazygit repaint constantly, so a row is
-                // drawn as runs of equally styled cells instead of one cell at a time.
                 let style = cell_style(cell);
-                text.clear();
-                text.push_str(cell_text(cell));
-                let mut end = col + 1;
-                while end < inner.width {
-                    let Some(cell) = screen.cell(row, end) else {
-                        break;
-                    };
-                    if !cell.is_wide_continuation() {
-                        if cell_style(cell) != style {
-                            break;
-                        }
-                        text.push_str(cell_text(cell));
-                    }
-                    end += 1;
+                let wide = cell.is_wide();
+                if wide && col + 1 < inner.width {
+                    surface.set_grapheme(inner.x + col, y, cell_text(cell), 2, style);
+                    col += 2;
+                } else {
+                    let text = if wide { " " } else { cell_text(cell) };
+                    surface.set_grapheme(inner.x + col, y, text, 1, style);
+                    col += 1;
                 }
-                surface.set_stringn(inner.x + col, y, &text, (inner.width - col) as usize, style);
-                col = end;
             }
         }
     }

@@ -142,7 +142,7 @@ pub struct Document {
     pub(crate) id: DocumentId,
     pub(crate) comments: Vec<crate::review::Comment>,
     pub(crate) review_draft: Option<crate::review::ReviewDraft>,
-    pub(crate) review_notes: OnceLock<Vec<crate::review::ReviewNote>>,
+    pub(crate) review_notes: std::cell::RefCell<crate::review::ReviewCache>,
     text: Rope,
     selections: HashMap<ViewId, Selection>,
     view_data: HashMap<ViewId, ViewData>,
@@ -154,6 +154,9 @@ pub struct Document {
     pub(crate) inlay_hints: HashMap<ViewId, DocumentInlayHints>,
     /// Concealed character ranges for each view, sorted and non-overlapping.
     pub(crate) folds: HashMap<ViewId, Vec<std::ops::Range<usize>>>,
+    /// Cached cursor-line foldability probe `(doc_version, has_syntax, line, openable)`
+    /// to avoid re-running Tree-sitter `FoldQuery` on every redraw frame.
+    cursor_fold_cache: Cell<Option<(i32, bool, usize, bool)>>,
     /// Jump label overlays for each view.
     pub(crate) jump_labels: HashMap<ViewId, Vec<Overlay>>,
     /// LSP document highlights for each view, stored as char ranges.
@@ -214,6 +217,7 @@ pub struct Document {
 
     diff_handle: Option<DiffHandle>,
     diff_base_revision: u64,
+    diff_base_digest: Option<(usize, u64)>,
     diff_base: Option<Rope>,
     version_control_head: Option<Arc<ArcSwap<Box<str>>>>,
 
@@ -769,7 +773,7 @@ impl Document {
             id: DocumentId::default(),
             comments: Vec::new(),
             review_draft: None,
-            review_notes: OnceLock::new(),
+            review_notes: std::cell::RefCell::default(),
             active_snippet: None,
             path: None,
             relative_path: OnceLock::new(),
@@ -800,12 +804,14 @@ impl Document {
             language_servers: HashMap::new(),
             diff_handle: None,
             diff_base_revision: 0,
+            diff_base_digest: None,
             diff_base: None,
             config,
             version_control_head: None,
             focused_at: std::time::Instant::now(),
             readonly: false,
             folds: HashMap::new(),
+            cursor_fold_cache: Cell::new(None),
             jump_labels: HashMap::new(),
             document_highlights: HashMap::new(),
             code_action_hints: HashSet::new(),
@@ -1363,6 +1369,10 @@ impl Document {
         };
     }
 
+    pub fn set_readonly(&mut self, readonly: bool) {
+        self.readonly = readonly;
+    }
+
     /// Reload the document from its path.
     pub fn reload(
         &mut self,
@@ -1426,11 +1436,47 @@ impl Document {
             Some(base) => self.set_diff_base(base),
             None => {
                 self.diff_base = None;
+                self.diff_base_digest = None;
                 if self.diff_handle.take().is_some() {
                     self.diff_base_revision = self.diff_base_revision.wrapping_add(1);
                 }
             }
         }
+    }
+
+    /// Apply a pre-decoded VCS snapshot produced off the UI thread.
+    pub fn refresh_diff_base_rope(
+        &mut self,
+        base: Option<(Rope, (usize, u64))>,
+        head: Option<Arc<ArcSwap<Box<str>>>>,
+    ) {
+        self.version_control_head = head;
+        match base {
+            Some((diff_base, digest)) => {
+                if self.diff_base_digest == Some(digest) && self.diff_base.as_ref() == Some(&diff_base) {
+                    return;
+                }
+                self.diff_base_digest = Some(digest);
+                self.diff_base = Some(diff_base.clone());
+                self.diff_base_revision = self.diff_base_revision.wrapping_add(1);
+                if let Some(differ) = &self.diff_handle {
+                    differ.update_diff_base(diff_base);
+                } else {
+                    self.diff_handle = Some(DiffHandle::new(diff_base, self.text.clone()));
+                }
+            }
+            None => {
+                self.diff_base = None;
+                self.diff_base_digest = None;
+                if self.diff_handle.take().is_some() {
+                    self.diff_base_revision = self.diff_base_revision.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    pub fn diff_base_digest(&self) -> Option<(usize, u64)> {
+        self.diff_base_digest
     }
 
     /// Sets the [`Document`]'s encoding with the encoding correspondent to `label`.
@@ -1476,6 +1522,7 @@ impl Document {
         loader: &syntax::Loader,
     ) {
         self.language = language_config;
+        self.cursor_fold_cache.set(None);
         self.syntax = self.language.as_ref().and_then(|config| {
             Syntax::new(self.text.slice(..), config.language(), loader)
                 .map_err(|err| {
@@ -1769,7 +1816,7 @@ impl Document {
             }
         }
 
-        self.review_notes.take();
+        self.invalidate_review_snapshot();
         true
     }
 
@@ -2143,16 +2190,18 @@ impl Document {
     }
 
     /// Track base refreshes without taking the diff worker's lock during layout.
-    pub(crate) fn diff_base_revision(&self) -> u64 {
+    pub fn diff_base_revision(&self) -> u64 {
         self.diff_base_revision
     }
 
     /// Intialize/updates the differ for this document with a new base.
     pub fn set_diff_base(&mut self, diff_base: Vec<u8>) {
+        let digest = diff_base_bytes_digest(&diff_base);
         if let Ok((diff_base, ..)) = from_reader(&mut diff_base.as_slice(), Some(self.encoding)) {
-            if self.diff_base.as_ref() == Some(&diff_base) {
+            if self.diff_base_digest == Some(digest) && self.diff_base.as_ref() == Some(&diff_base) {
                 return;
             }
+            self.diff_base_digest = Some(digest);
             self.diff_base = Some(diff_base.clone());
             self.diff_base_revision = self.diff_base_revision.wrapping_add(1);
             if let Some(differ) = &self.diff_handle {
@@ -2634,6 +2683,35 @@ impl Document {
             .filter(|(first, _)| *first == line)
     }
 
+    /// Cached check for whether `line` begins a foldable syntax region in the current snapshot.
+    pub fn has_fold_at_line(&self, line: usize) -> bool {
+        let has_syntax = self.syntax.is_some();
+        if let Some((ver, syn, cached_line, openable)) = self.cursor_fold_cache.get() {
+            if ver == self.version && syn == has_syntax && cached_line == line {
+                return openable;
+            }
+        }
+        let openable = self.fold_range_at_line(line).is_some();
+        self.cursor_fold_cache
+            .set(Some((self.version, has_syntax, line, openable)));
+        openable
+    }
+
+    /// Whether a closed fold starts on `line` in `view_id`, in O(log F).
+    pub fn is_line_folded(&self, view_id: ViewId, line: usize) -> bool {
+        let folds = self.folds(view_id);
+        if folds.is_empty() {
+            return false;
+        }
+        let text = self.text.slice(..);
+        let line_start = text.line_to_char(line);
+        let line_end = line_start + text.line(line).len_chars();
+        let idx = folds.partition_point(|fold| fold.start < line_start);
+        folds
+            .get(idx)
+            .is_some_and(|fold| fold.start >= line_start && fold.start < line_end)
+    }
+
     /// Closed folds in this view, in document order.
     pub fn folds(&self, view_id: ViewId) -> &[std::ops::Range<usize>] {
         self.folds.get(&view_id).map_or(&[], Vec::as_slice)
@@ -2641,27 +2719,49 @@ impl Document {
 
     /// Conceal the lines following the first line, retaining a closing delimiter.
     pub fn fold(&mut self, view_id: ViewId, first_line: usize, last_line: usize) {
+        self.fold_many(view_id, &[(first_line, last_line)]);
+    }
+
+    /// Batch-insert multiple folds and remap the view's selection once.
+    pub fn fold_many(&mut self, view_id: ViewId, ranges: &[(usize, usize)]) {
         let text = self.text.slice(..);
-        if first_line >= last_line || last_line >= text.len_lines() {
+        let len_lines = text.len_lines();
+        let mut applied_lines = Vec::new();
+        {
+            let folds = self.folds.entry(view_id).or_default();
+            for &(first_line, last_line) in ranges {
+                if first_line >= last_line || last_line >= len_lines {
+                    continue;
+                }
+                let start = helix_core::line_ending::line_end_char_index(&text, first_line);
+                let last_line_start = text.line_to_char(last_line);
+                let closing_column = text
+                    .line(last_line)
+                    .chars()
+                    .position(|ch| !ch.is_whitespace());
+                let end = closing_column
+                    .map(|column| last_line_start + column)
+                    .filter(|&pos| matches!(text.char(pos), '}' | ']' | ')'))
+                    .unwrap_or_else(|| {
+                        helix_core::line_ending::line_end_char_index(&text, last_line)
+                    });
+                folds.retain(|fold| fold.end <= start || end <= fold.start);
+                let index = folds.partition_point(|fold| fold.start < start);
+                folds.insert(index, start..end);
+                applied_lines.push((first_line, last_line));
+            }
+        }
+        if applied_lines.is_empty() {
             return;
         }
-        let start = helix_core::line_ending::line_end_char_index(&text, first_line);
-        let last_line_start = text.line_to_char(last_line);
-        let closing_column = text
-            .line(last_line)
-            .chars()
-            .position(|ch| !ch.is_whitespace());
-        let end = closing_column
-            .map(|column| last_line_start + column)
-            .filter(|&pos| matches!(text.char(pos), '}' | ']' | ')'))
-            .unwrap_or_else(|| helix_core::line_ending::line_end_char_index(&text, last_line));
-        let folds = self.folds.entry(view_id).or_default();
-        folds.retain(|fold| fold.end <= start || end <= fold.start);
-        let index = folds.partition_point(|fold| fold.start < start);
-        folds.insert(index, start..end);
+        let text = self.text.slice(..);
         let selection = self.selection(view_id).clone().transform(|range| {
             let line = range.cursor_line(text);
-            if first_line < line && line <= last_line {
+            if let Some(&(first_line, _)) = applied_lines
+                .iter()
+                .rev()
+                .find(|&&(first, last)| first < line && line <= last)
+            {
                 Range::point(text.line_to_char(first_line))
             } else {
                 range
@@ -2672,14 +2772,36 @@ impl Document {
 
     /// Open the fold containing the cursor or starting on the cursor's line.
     pub fn unfold(&mut self, view_id: ViewId, cursor: usize) -> bool {
-        let text = self.text.slice(..);
-        let line = text.char_to_line(cursor);
+        self.unfold_many(view_id, &[cursor])
+    }
+
+    /// Open every fold intersecting any cursor's line in O((S + F) log F).
+    pub fn unfold_many(&mut self, view_id: ViewId, cursors: &[usize]) -> bool {
         let Some(folds) = self.folds.get_mut(&view_id) else {
             return false;
         };
+        if folds.is_empty() || cursors.is_empty() {
+            return false;
+        }
+        let text = self.text.slice(..);
+        let mut line_bounds: Vec<(usize, usize)> = cursors
+            .iter()
+            .map(|&cursor| {
+                let line = text.char_to_line(cursor);
+                let start = text.line_to_char(line);
+                let end = start + text.line(line).len_chars();
+                (start, end)
+            })
+            .collect();
+        line_bounds.sort_unstable();
+        line_bounds.dedup();
         let before = folds.len();
         folds.retain(|fold| {
-            !(text.char_to_line(fold.start) <= line && line <= text.char_to_line(fold.end))
+            // A fold covers line `[line_start, line_end)` iff `fold.start < line_end && fold.end >= line_start`.
+            let idx = line_bounds.partition_point(|&(_, line_end)| line_end <= fold.start);
+            !line_bounds
+                .get(idx)
+                .is_some_and(|&(line_start, _)| fold.end >= line_start)
         });
         before != folds.len()
     }
@@ -2802,6 +2924,16 @@ impl Display for FormatterError {
             }
         }
     }
+}
+
+/// Compute a fast (length, 64-bit FNV-1a) digest for comparing raw VCS diff-base blobs off the UI thread.
+pub fn diff_base_bytes_digest(bytes: &[u8]) -> (usize, u64) {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (bytes.len(), hash)
 }
 
 #[cfg(test)]

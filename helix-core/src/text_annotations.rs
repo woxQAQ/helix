@@ -278,6 +278,7 @@ impl<T: ?Sized> Drop for RawBox<T> {
 pub struct TextAnnotations<'a> {
     /// Sorted, non-overlapping character ranges displayed as a single ellipsis.
     folds: &'a [Range<usize>],
+    fold_cursor: Cell<usize>,
     inline_annotations: Vec<Layer<'a, InlineAnnotation, Option<Highlight>>>,
     overlays: Vec<Layer<'a, Overlay, Option<Highlight>>>,
     line_annotations: Vec<(Cell<usize>, RawBox<dyn LineAnnotation + 'a>)>,
@@ -296,6 +297,7 @@ impl<'a> TextAnnotations<'a> {
     /// Set sorted, non-overlapping concealed ranges, aligned to grapheme boundaries.
     pub fn set_folds(&mut self, folds: &'a [Range<usize>]) {
         self.folds = folds;
+        self.fold_cursor.set(0);
     }
 
     pub fn folds(&self) -> &[Range<usize>] {
@@ -303,14 +305,39 @@ impl<'a> TextAnnotations<'a> {
     }
 
     pub fn fold_at(&self, char_idx: usize) -> Option<&Range<usize>> {
+        if self.folds.is_empty() {
+            return None;
+        }
         let index = self.folds.partition_point(|fold| fold.end <= char_idx);
         self.folds
             .get(index)
             .filter(|fold| fold.contains(&char_idx))
     }
 
+    /// Monotonic $O(1)$-amortized fold lookup for sequential formatting passes.
+    pub fn next_fold_at(&self, char_idx: usize) -> Option<&Range<usize>> {
+        if self.folds.is_empty() {
+            return None;
+        }
+        let mut cursor = self.fold_cursor.get();
+        while let Some(fold) = self.folds.get(cursor) {
+            if fold.end <= char_idx {
+                cursor += 1;
+            } else {
+                self.fold_cursor.set(cursor);
+                return fold.contains(&char_idx).then_some(fold);
+            }
+        }
+        self.fold_cursor.set(cursor);
+        None
+    }
+
     /// Prepare the TextAnnotations for iteration starting at char_idx
     pub fn reset_pos(&self, char_idx: usize) {
+        if !self.folds.is_empty() {
+            self.fold_cursor
+                .set(self.folds.partition_point(|fold| fold.end <= char_idx));
+        }
         reset_pos(&self.inline_annotations, char_idx, |annot| annot.char_idx);
         reset_pos(&self.overlays, char_idx, |annot| annot.char_idx);
         for (next_anchor, layer) in &self.line_annotations {

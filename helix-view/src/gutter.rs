@@ -164,6 +164,8 @@ pub fn line_numbers<'doc>(
     let current_line = doc
         .text()
         .char_to_line(doc.selection(view.id).primary().cursor(text));
+    // Compute the cursor row's openable fold state once per frame via Document's cached probe.
+    let current_line_openable = doc.has_fold_at_line(current_line);
 
     let line_number = editor.config().line_number;
     let mode = editor.mode;
@@ -195,14 +197,8 @@ pub fn line_numbers<'doc>(
 
                 if first_visual_line {
                     write!(out, "{:>1$} ", display_num, width - 2).unwrap();
-                    let closed = doc
-                        .folds(view_id)
-                        .iter()
-                        .any(|fold| text.char_to_line(fold.start) == line);
-                    // Probing every visible line for an unopened fold repeats syntax queries
-                    // on each redraw. As in Zed, only the cursor row gets that probe; closed
-                    // folds are a cheap ordered lookup.
-                    let openable = line == current_line && doc.fold_range_at_line(line).is_some();
+                    let closed = doc.is_line_folded(view_id, line);
+                    let openable = line == current_line && current_line_openable;
                     out.push(if closed {
                         '▶'
                     } else if openable {

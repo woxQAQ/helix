@@ -75,11 +75,26 @@ impl Component for ReviewInput {
                 }
             }
             Event::Key(shift!(Enter) | alt!(Enter)) => self.input.insert_str("\n", cx.editor),
-            Event::Paste(text) => self
-                .input
-                .insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"), cx.editor),
+            Event::Paste(text) => {
+                if text.contains('\r') {
+                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                    self.input.insert_str(&normalized, cx.editor);
+                } else {
+                    self.input.insert_str(text, cx.editor);
+                }
+            }
             Event::Key(_) => {
                 self.input.handle_event(event, cx);
+            }
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    helix_view::input::MouseEventKind::Moved
+                        | helix_view::input::MouseEventKind::Up(_)
+                        | helix_view::input::MouseEventKind::Drag(_)
+                ) =>
+            {
+                return EventResult::Ignored(None);
             }
             Event::Mouse(_) => return EventResult::Consumed(None),
             _ => return EventResult::Ignored(None),

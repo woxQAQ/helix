@@ -78,11 +78,16 @@ pub(crate) fn is_binary(buffer: &[u8]) -> bool {
 
 /// Inspect a leading chunk without loading the entire file into a document.
 pub(crate) fn file_is_binary(path: &Path) -> io::Result<bool> {
-    let mut buffer = Vec::with_capacity(1024);
-    std::fs::File::open(path)?
-        .take(1024)
-        .read_to_end(&mut buffer)?;
-    Ok(is_binary(&buffer))
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = [0u8; 1024];
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(is_binary(&buffer[..filled]))
 }
 
 /// Function used for filtering dir entries in the various file pickers.

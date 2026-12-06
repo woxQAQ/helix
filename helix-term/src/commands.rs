@@ -781,34 +781,29 @@ fn fold(cx: &mut Context) {
             .set_status("No multiline selection or syntax node to fold");
         return;
     }
-    for (first, last) in ranges {
-        doc.fold(view.id, first, last);
-    }
+    doc.fold_many(view.id, &ranges);
 }
 
 fn unfold(cx: &mut Context) {
     let (view, doc) = current!(cx.editor);
+    let text = doc.text().slice(..);
     let cursors: Vec<_> = doc
         .selection(view.id)
         .iter()
-        .map(|range| range.cursor(doc.text().slice(..)))
+        .map(|range| range.cursor(text))
         .collect();
-    for cursor in cursors {
-        doc.unfold(view.id, cursor);
-    }
+    doc.unfold_many(view.id, &cursors);
 }
 
 fn toggle_fold(cx: &mut Context) {
     let (view, doc) = current!(cx.editor);
-    let has_fold = doc.selection(view.id).iter().any(|range| {
-        let line = doc.text().char_to_line(range.cursor(doc.text().slice(..)));
-        doc.folds(view.id).iter().any(|fold| {
-            doc.text().char_to_line(fold.start) <= line && line <= doc.text().char_to_line(fold.end)
-        })
-    });
-    if has_fold {
-        unfold(cx);
-    } else {
+    let text = doc.text().slice(..);
+    let cursors: Vec<_> = doc
+        .selection(view.id)
+        .iter()
+        .map(|range| range.cursor(text))
+        .collect();
+    if !doc.unfold_many(view.id, &cursors) {
         fold(cx);
     }
 }
@@ -867,6 +862,7 @@ fn move_review_row(view: &View, doc: &mut Document, dir: Direction) -> bool {
         return false;
     }
     let forward = dir == Direction::Forward;
+    let mut computed_next_range = None;
     let (anchor, next_row) = if let Some((anchor, offset)) = focus.and_then(|f| notes.position(f)) {
         (
             anchor,
@@ -879,34 +875,44 @@ fn move_review_row(view: &View, doc: &mut Document, dir: Direction) -> bool {
     } else {
         let range = selection.primary();
         let cursor = range.cursor(text);
-        let next =
-            move_vertically_visual(text, range, dir, 1, Movement::Move, &fmt, &mut annotations)
-                .cursor(text);
+        let next_range =
+            move_vertically_visual(text, range, dir, 1, Movement::Move, &fmt, &mut annotations);
+        let next = next_range.cursor(text);
+        computed_next_range = Some(next_range);
         let line = text.char_to_line(cursor);
         let destination = text.char_to_line(next);
         if destination == line && !(forward && line + 1 == text.len_lines() && next == cursor) {
-            return false;
+            drop(annotations);
+            doc.set_selection(view.id, Selection::from(next_range));
+            return true;
         }
         let anchor = line_end_char_index(&text, if forward { line } else { destination });
         if doc.folds(view.id).iter().any(|fold| fold.contains(&anchor)) {
-            return false;
+            drop(annotations);
+            doc.set_selection(view.id, Selection::from(next_range));
+            return true;
         }
         let index = if forward {
             Some(0)
         } else {
-            notes.rows_at(anchor).count().checked_sub(1)
+            notes.row_count_at(anchor).checked_sub(1)
         };
         (anchor, index)
     };
     let target = next_row
         .and_then(|row| notes.rows_at(anchor).nth(row))
         .map(|row| row.focus);
-    drop(annotations);
     if let Some(target) = target {
+        drop(annotations);
         doc.set_review_focus(view.id, Some(target));
         return true;
     }
     if focus.is_none() {
+        drop(annotations);
+        if let Some(next_range) = computed_next_range {
+            doc.set_selection(view.id, Selection::from(next_range));
+            return true;
+        }
         return false;
     }
     let line = text.char_to_line(anchor);
@@ -914,7 +920,6 @@ fn move_review_row(view: &View, doc: &mut Document, dir: Direction) -> bool {
         return true;
     }
     let cursor = selection.primary().cursor(text);
-    let annotations = view.text_annotations(doc, None);
     let col = visual_offset_from_block(text, cursor, cursor, &fmt, &annotations)
         .0
         .col;

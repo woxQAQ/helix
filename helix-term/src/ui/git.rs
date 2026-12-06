@@ -1,19 +1,17 @@
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{collections::HashMap, path::PathBuf, process::Stdio, time::Duration};
 
-use helix_core::text_annotations::InlineAnnotation;
-use helix_view::{current_ref, DocumentId, Editor};
-use tokio::{io::AsyncWriteExt, process::Command};
+use helix_core::{text_annotations::InlineAnnotation, Rope};
+use helix_view::{current_ref, graphics::Style, DocumentId, Editor};
+use tokio::{io::AsyncWriteExt, process::Command, task::AbortHandle};
 
-use crate::{
-    commands,
-    job::{Callback, Jobs},
-};
+use crate::{commands, job, job::Jobs};
 
 /// A request identifies the exact buffer snapshot whose line was blamed.
 #[derive(Clone, PartialEq, Eq)]
 struct BlameRequest {
     document: DocumentId,
     version: i32,
+    diff_base_revision: u64,
     line: usize,
     path: PathBuf,
 }
@@ -24,12 +22,26 @@ impl BlameRequest {
         Some(Self {
             document: doc.id(),
             version: doc.version(),
+            diff_base_revision: doc.diff_base_revision(),
             line: doc
                 .selection(view.id)
                 .primary()
                 .cursor_line(doc.text().slice(..)),
             path: doc.path()?.to_owned(),
         })
+    }
+
+    fn matches(&self, editor: &Editor) -> bool {
+        let (view, doc) = current_ref!(editor);
+        doc.id() == self.document
+            && doc.version() == self.version
+            && doc.diff_base_revision() == self.diff_base_revision
+            && doc.path() == Some(self.path.as_path())
+            && doc
+                .selection(view.id)
+                .primary()
+                .cursor_line(doc.text().slice(..))
+                == self.line
     }
 }
 
@@ -39,12 +51,30 @@ pub(super) struct InlineBlame {
     generation: u64,
     request: Option<BlameRequest>,
     annotation: Vec<InlineAnnotation>,
+    in_flight: Option<AbortHandle>,
+    cache_snapshot: Option<(DocumentId, i32, u64, PathBuf)>,
+    cache: HashMap<usize, String>,
+}
+
+impl Drop for InlineBlame {
+    fn drop(&mut self) {
+        if let Some(handle) = self.in_flight.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl InlineBlame {
+    fn cancel_in_flight(&mut self) {
+        if let Some(handle) = self.in_flight.take() {
+            handle.abort();
+        }
+    }
+
     pub fn toggle(&mut self, editor: &mut Editor, jobs: &mut Jobs) {
         self.enabled = !self.enabled;
         self.generation += 1;
+        self.cancel_in_flight();
         self.request = None;
         self.annotation.clear();
         if self.enabled {
@@ -53,20 +83,21 @@ impl InlineBlame {
     }
 
     pub fn annotations(&self, editor: &Editor) -> &[InlineAnnotation] {
-        if self.enabled && self.request.is_some() && self.request == BlameRequest::current(editor) {
+        if self.enabled && self.request.as_ref().is_some_and(|req| req.matches(editor)) {
             &self.annotation
         } else {
             &[]
         }
     }
 
-    pub fn refresh(&mut self, editor: &mut Editor, jobs: &mut Jobs) {
+    pub fn refresh(&mut self, editor: &mut Editor, _jobs: &mut Jobs) {
         if !self.enabled {
             return;
         }
         let Some(request) = BlameRequest::current(editor) else {
             if self.request.take().is_some() {
                 self.generation += 1;
+                self.cancel_in_flight();
             }
             self.annotation.clear();
             return;
@@ -74,78 +105,125 @@ impl InlineBlame {
         if self.request.as_ref() == Some(&request) {
             return;
         }
+        self.cancel_in_flight();
         self.request = Some(request.clone());
         self.annotation.clear();
         self.generation += 1;
         let generation = self.generation;
         let (_, doc) = current_ref!(editor);
-        let text = doc.text().to_string();
         let anchor = doc.text().line_to_char(request.line)
             + helix_core::line_ending::line_without_line_ending(
                 &doc.text().slice(..),
                 request.line,
             )
             .len_chars();
-        jobs.callback(async move {
+
+        let snapshot_key = (
+            request.document,
+            request.version,
+            request.diff_base_revision,
+            request.path.clone(),
+        );
+        if self.cache_snapshot.as_ref() != Some(&snapshot_key) {
+            self.cache.clear();
+            self.cache_snapshot = Some(snapshot_key.clone());
+        } else if let Some(cached) = self.cache.get(&request.line) {
+            self.annotation = vec![InlineAnnotation::new(anchor, cached.clone())];
+            return;
+        }
+
+        // Clone the Rope in O(1) instead of materializing the full file into a String on the UI thread.
+        let text = doc.text().clone();
+        let modified = doc.is_modified();
+        let handle = tokio::spawn(async move {
             let result = tokio::time::timeout(
                 Duration::from_secs(5),
-                blame_line(&request.path, request.line, text),
+                blame_line(&request.path, request.line, text, modified),
             )
             .await;
-            Ok(Callback::EditorCompositor(Box::new(
-                move |editor, compositor| {
-                    let Some(view) = compositor.find::<super::EditorView>() else {
-                        return;
-                    };
-                    let blame = &mut view.inline_blame;
-                    if !blame.enabled || blame.generation != generation {
-                        return;
-                    }
-                    match result {
-                        Ok(Ok(message)) => {
-                            blame.annotation =
-                                vec![InlineAnnotation::new(anchor, format!("  {message}"))];
-                        }
-                        Ok(Err(err)) => {
-                            if BlameRequest::current(editor).as_ref() == Some(&request) {
-                                editor.set_status(format!("Git blame: {err}"));
+            job::dispatch(move |editor, compositor| {
+                let Some(view) = compositor.find::<super::EditorView>() else {
+                    return;
+                };
+                let blame = &mut view.inline_blame;
+                if !blame.enabled || blame.generation != generation {
+                    return;
+                }
+                blame.in_flight = None;
+                match result {
+                    Ok(Ok(message)) => {
+                        let formatted = format!("  {message}");
+                        if blame.cache_snapshot.as_ref() == Some(&snapshot_key) {
+                            if blame.cache.len() >= 256 {
+                                blame.cache.clear();
                             }
+                            blame.cache.insert(request.line, formatted.clone());
                         }
-                        Err(_) => {
-                            blame.request = None;
-                            editor.set_status("Git blame timed out");
+                        blame.annotation = vec![InlineAnnotation::new(anchor, formatted)];
+                    }
+                    Ok(Err(err)) => {
+                        if request.matches(editor) {
+                            editor.set_status(format!("Git blame: {err}"));
                         }
                     }
-                },
-            )))
+                    Err(_) => {
+                        blame.request = None;
+                        editor.set_status("Git blame timed out");
+                    }
+                }
+            })
+            .await;
         });
+        self.in_flight = Some(handle.abort_handle());
     }
 }
 
-async fn blame_line(path: &std::path::Path, line: usize, text: String) -> anyhow::Result<String> {
-    if line >= text.lines().count() {
+async fn blame_line(
+    path: &std::path::Path,
+    line: usize,
+    text: Rope,
+    modified: bool,
+) -> anyhow::Result<String> {
+    let total_lines = text.len_lines().saturating_sub(usize::from(
+        text.len_chars() > 0 && text.line(text.len_lines() - 1).len_chars() == 0,
+    ));
+    if line >= total_lines {
         return Ok("Not committed yet".into());
     }
-    let mut child = Command::new("git")
-        .arg("--no-pager")
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-pager")
         .arg("-C")
         .arg(path.parent().unwrap())
-        .args(["blame", "--line-porcelain", "--contents", "-", "-L"])
+        .args(["blame", "--line-porcelain"]);
+    if modified {
+        cmd.args(["--contents", "-"]);
+    }
+    cmd.arg("-L")
         .arg(format!("{0},{0}", line + 1))
         .arg("--")
         .arg(path.file_name().unwrap())
-        .stdin(Stdio::piped())
+        .stdin(if modified {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stdin = child.stdin.take().unwrap();
-    let write = async move {
-        stdin.write_all(text.as_bytes()).await?;
-        stdin.shutdown().await
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let output = if modified {
+        let mut stdin = child.stdin.take().unwrap();
+        let write = async move {
+            for chunk in text.chunks() {
+                stdin.write_all(chunk.as_bytes()).await?;
+            }
+            stdin.shutdown().await
+        };
+        let (output, _) = tokio::join!(child.wait_with_output(), write);
+        output?
+    } else {
+        child.wait_with_output().await?
     };
-    let (output, _) = tokio::join!(child.wait_with_output(), write);
-    let output = output?;
     anyhow::ensure!(
         output.status.success(),
         "{}",
@@ -198,7 +276,7 @@ fn author_date(secs: &str, tz: &str) -> Option<String> {
 /// Draw at the line end without changing wrapping or document coordinates.
 pub(super) struct BlameDecoration<'a> {
     annotation: &'a InlineAnnotation,
-    style: helix_view::graphics::Style,
+    style: Style,
     ready: bool,
 }
 
@@ -258,7 +336,9 @@ impl super::text_decorations::Decoration for BlameDecoration<'_> {
 
 pub(super) struct HunkDecoration<'a> {
     preview: &'a helix_view::annotations::git::InlineHunk,
-    theme: &'a helix_view::Theme,
+    header_style: Style,
+    removed_style: Style,
+    added_style: Style,
     tab_width: u16,
     ready: bool,
 }
@@ -266,12 +346,15 @@ pub(super) struct HunkDecoration<'a> {
 impl<'a> HunkDecoration<'a> {
     pub fn new(
         preview: &'a helix_view::annotations::git::InlineHunk,
-        theme: &'a helix_view::Theme,
+        theme: &helix_view::Theme,
         tab_width: usize,
     ) -> Self {
+        let base = theme.get("ui.text");
         Self {
             preview,
-            theme,
+            header_style: base.patch(theme.get("diff.delta")),
+            removed_style: base.patch(theme.get("diff.minus")),
+            added_style: base.patch(theme.get("diff.plus")),
             tab_width: tab_width as u16,
             ready: false,
         }
@@ -316,14 +399,15 @@ impl super::text_decorations::Decoration for HunkDecoration<'_> {
             self.preview.lines.len().min(
                 (renderer.offset.row + renderer.viewport.height as usize).saturating_sub(start),
             );
+        let left = renderer.offset.col;
+        let right = left + renderer.viewport.width as usize;
         for index in first..end {
             let line = &self.preview.lines[index];
-            let scope = match line.kind {
-                HunkLineKind::Header => "diff.delta",
-                HunkLineKind::Removed => "diff.minus",
-                HunkLineKind::Added => "diff.plus",
+            let style = match line.kind {
+                HunkLineKind::Header => self.header_style,
+                HunkLineKind::Removed => self.removed_style,
+                HunkLineKind::Added => self.added_style,
             };
-            let style = self.theme.get("ui.text").patch(self.theme.get(scope));
             let row = (start + index) as u16;
             renderer.set_style(
                 Rect::new(renderer.viewport.x, row, renderer.viewport.width, 1),
@@ -331,30 +415,23 @@ impl super::text_decorations::Decoration for HunkDecoration<'_> {
             );
             let mut column = 0;
             for text in line.text.graphemes(true) {
+                let is_tab = text == "\t";
                 let grapheme = Grapheme::new(text.into(), column, self.tab_width);
-                let control = !matches!(text, "\t") && text.chars().any(char::is_control);
+                let control = !is_tab && text.chars().any(char::is_control);
                 let width = if control { 1 } else { grapheme.width() };
                 let end_column = column + width;
-                let left = renderer.offset.col;
-                let right = left + renderer.viewport.width as usize;
                 if column >= right {
                     break;
                 }
                 if column >= left && end_column <= right {
-                    let text = if text == "\t" {
-                        " ".repeat(width)
+                    let x = renderer.viewport.x + (column - left) as u16;
+                    if is_tab {
+                        renderer.set_spaces(x, row, width, style);
                     } else if control {
-                        "�".into()
+                        renderer.set_grapheme(x, row, "\u{FFFD}", 1, style);
                     } else {
-                        text.into()
-                    };
-                    renderer.set_stringn(
-                        renderer.viewport.x + (column - left) as u16,
-                        row,
-                        &text,
-                        width,
-                        style,
-                    );
+                        renderer.set_grapheme(x, row, text, width, style);
+                    }
                 }
                 column = end_column;
             }

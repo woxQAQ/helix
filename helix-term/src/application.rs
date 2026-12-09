@@ -67,6 +67,78 @@ type TerminalEvent = crossterm::event::Event;
 
 type Terminal = tui::terminal::Terminal<TerminalBackend>;
 
+const MAX_COALESCED_MOUSE_EVENTS: usize = 64;
+
+#[cfg(not(windows))]
+fn is_coalescible_mouse_event(event: &TerminalEvent) -> bool {
+    use termina::event::{MouseEvent, MouseEventKind};
+    matches!(
+        event,
+        termina::Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+                | MouseEventKind::Moved
+                | MouseEventKind::Drag(_),
+            ..
+        })
+    )
+}
+
+#[cfg(windows)]
+fn is_coalescible_mouse_event(event: &TerminalEvent) -> bool {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    matches!(
+        event,
+        crossterm::event::Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+                | MouseEventKind::Moved
+                | MouseEventKind::Drag(_),
+            ..
+        })
+    )
+}
+
+#[cfg(not(windows))]
+fn is_mouse_moved(event: &TerminalEvent) -> bool {
+    matches!(
+        event,
+        termina::Event::Mouse(termina::event::MouseEvent {
+            kind: termina::event::MouseEventKind::Moved,
+            ..
+        })
+    )
+}
+
+#[cfg(windows)]
+fn is_mouse_moved(event: &TerminalEvent) -> bool {
+    matches!(
+        event,
+        crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Moved,
+            ..
+        })
+    )
+}
+
+/// Non-blockingly poll the next ready item from `input_stream` using the current task's waker.
+async fn try_next_event<S>(input_stream: &mut S) -> Option<Option<std::io::Result<TerminalEvent>>>
+where
+    S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
+{
+    use std::{pin::Pin, task::Poll};
+
+    std::future::poll_fn(|cx| match Pin::new(&mut *input_stream).poll_next(cx) {
+        Poll::Ready(item) => Poll::Ready(Some(item)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
 pub struct Application {
     compositor: Compositor,
     terminal: Terminal,
@@ -80,6 +152,8 @@ pub struct Application {
 
     theme_mode: Option<theme::Mode>,
     file_watcher: crate::file_watcher::FileWatcher,
+    /// Terminal event peeked while coalescing a burst of mouse events, deferred to the next tick.
+    pending_event: Option<std::io::Result<TerminalEvent>>,
 }
 
 #[cfg(feature = "integration")]
@@ -268,6 +342,7 @@ impl Application {
             lsp_progress: LspProgressMap::new(),
             theme_mode,
             file_watcher,
+            pending_event: None,
         };
 
         Ok(app)
@@ -332,54 +407,58 @@ impl Application {
 
             use futures_util::StreamExt;
 
-            tokio::select! {
-                biased;
+            if let Some(event) = self.pending_event.take() {
+                self.handle_terminal_event_batch(event, input_stream).await;
+            } else {
+                tokio::select! {
+                    biased;
 
-                Some(signal) = self.signals.next() => {
-                    if !self.handle_signals(signal).await {
-                        return false;
-                    };
-                }
-                Some(event) = input_stream.next() => {
-                    self.handle_terminal_events(event).await;
-                }
-                Some(()) = self.file_watcher.next() => {
-                    self.file_watcher.refresh(&self.editor, &mut self.compositor, &mut self.jobs);
-                }
-                Some(callback) = self.jobs.callbacks.recv() => {
-                    if let Some(job) = self.jobs.handle_callback(&mut self.editor, &mut self.compositor, Ok(Some(callback))) {
-                        self.jobs.add(job);
+                    Some(signal) = self.signals.next() => {
+                        if !self.handle_signals(signal).await {
+                            return false;
+                        };
                     }
-                    self.render().await;
-                }
-                Some(msg) = self.jobs.status_messages.recv() => {
-                    let severity = match msg.severity{
-                        helix_event::status::Severity::Hint => Severity::Hint,
-                        helix_event::status::Severity::Info => Severity::Info,
-                        helix_event::status::Severity::Warning => Severity::Warning,
-                        helix_event::status::Severity::Error => Severity::Error,
-                    };
-                    // TODO: show multiple status messages at once to avoid clobbering
-                    self.editor.status_msg = Some((msg.message, severity));
-                    helix_event::request_redraw();
-                }
-                Some(callback) = self.jobs.wait_futures.next() => {
-                    if let Some(job) = self.jobs.handle_callback(&mut self.editor, &mut self.compositor, callback) {
-                        self.jobs.add(job);
+                    Some(event) = input_stream.next() => {
+                        self.handle_terminal_event_batch(event, input_stream).await;
                     }
-                    self.render().await;
-                }
-                event = self.editor.wait_event() => {
-                    let _idle_handled = self.handle_editor_event(event).await;
+                    Some(()) = self.file_watcher.next() => {
+                        self.file_watcher.refresh(&self.editor, &mut self.compositor, &mut self.jobs);
+                    }
+                    Some(callback) = self.jobs.callbacks.recv() => {
+                        if let Some(job) = self.jobs.handle_callback(&mut self.editor, &mut self.compositor, Ok(Some(callback))) {
+                            self.jobs.add(job);
+                        }
+                        self.render().await;
+                    }
+                    Some(msg) = self.jobs.status_messages.recv() => {
+                        let severity = match msg.severity{
+                            helix_event::status::Severity::Hint => Severity::Hint,
+                            helix_event::status::Severity::Info => Severity::Info,
+                            helix_event::status::Severity::Warning => Severity::Warning,
+                            helix_event::status::Severity::Error => Severity::Error,
+                        };
+                        // TODO: show multiple status messages at once to avoid clobbering
+                        self.editor.status_msg = Some((msg.message, severity));
+                        helix_event::request_redraw();
+                    }
+                    Some(callback) = self.jobs.wait_futures.next() => {
+                        if let Some(job) = self.jobs.handle_callback(&mut self.editor, &mut self.compositor, callback) {
+                            self.jobs.add(job);
+                        }
+                        self.render().await;
+                    }
+                    event = self.editor.wait_event() => {
+                        let _idle_handled = self.handle_editor_event(event).await;
 
-                    #[cfg(feature = "integration")]
-                    {
-                        // Don't report idle while a save is still in flight, or an assertion on the post-save document state (e.g. its path,
-                        // set in `handle_document_write`) can run before the `DocumentSavedEvent` is processed. Slow file I/O on Windows
-                        // (atomic_save's rename/fsync dance over the still-open temp file) makes this race observable.
-                        // Errors produce an event too, so it cannot hang.
-                        if _idle_handled && self.editor.write_count == 0 {
-                            return true;
+                        #[cfg(feature = "integration")]
+                        {
+                            // Don't report idle while a save is still in flight, or an assertion on the post-save document state (e.g. its path,
+                            // set in `handle_document_write`) can run before the `DocumentSavedEvent` is processed. Slow file I/O on Windows
+                            // (atomic_save's rename/fsync dance over the still-open temp file) makes this race observable.
+                            // Errors produce an event too, so it cannot hang.
+                            if _idle_handled && self.editor.write_count == 0 {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -721,7 +800,7 @@ impl Application {
         false
     }
 
-    pub async fn handle_terminal_events(&mut self, event: std::io::Result<TerminalEvent>) {
+    fn process_terminal_event(&mut self, event: std::io::Result<TerminalEvent>) -> bool {
         #[cfg(not(windows))]
         use termina::escape::csi;
 
@@ -731,7 +810,7 @@ impl Application {
             scroll: None,
         };
         // Handle key events
-        let should_redraw = match event.unwrap() {
+        match event.unwrap() {
             #[cfg(not(windows))]
             termina::Event::WindowResized(termina::WindowSize { rows, cols, .. }) => {
                 self.terminal
@@ -797,7 +876,69 @@ impl Application {
                 }
                 self.compositor.handle_event(&event, &mut cx)
             }
+        }
+    }
+
+    pub async fn handle_terminal_events(&mut self, event: std::io::Result<TerminalEvent>) {
+        let should_redraw = self.process_terminal_event(event);
+
+        if should_redraw && !self.editor.should_close() {
+            self.render().await;
+        }
+    }
+
+    async fn handle_terminal_event_batch<S>(
+        &mut self,
+        first: std::io::Result<TerminalEvent>,
+        input_stream: &mut S,
+    ) where
+        S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
+    {
+        let Ok(first_event) = first else {
+            self.handle_terminal_events(first).await;
+            return;
         };
+
+        if !is_coalescible_mouse_event(&first_event) {
+            self.handle_terminal_events(Ok(first_event)).await;
+            return;
+        }
+
+        // Drain queued mouse scroll/move/drag bursts into a single render pass so high-rate
+        // wheel or trackpad input does not backlog full-screen redraws across the PTY.
+        let mut should_redraw = false;
+        let mut deferred_moved = None;
+        if is_mouse_moved(&first_event) {
+            deferred_moved = Some(first_event);
+        } else {
+            should_redraw |= self.process_terminal_event(Ok(first_event));
+        }
+
+        let mut drained = 0usize;
+        while drained < MAX_COALESCED_MOUSE_EVENTS && !self.editor.should_close() {
+            match try_next_event(input_stream).await {
+                None | Some(None) => break,
+                Some(Some(Ok(ev))) if is_coalescible_mouse_event(&ev) => {
+                    drained += 1;
+                    if is_mouse_moved(&ev) {
+                        deferred_moved = Some(ev);
+                    } else {
+                        deferred_moved = None;
+                        should_redraw |= self.process_terminal_event(Ok(ev));
+                    }
+                }
+                Some(Some(other)) => {
+                    self.pending_event = Some(other);
+                    break;
+                }
+            }
+        }
+
+        if let Some(moved) = deferred_moved {
+            if !self.editor.should_close() {
+                should_redraw |= self.process_terminal_event(Ok(moved));
+            }
+        }
 
         if should_redraw && !self.editor.should_close() {
             self.render().await;

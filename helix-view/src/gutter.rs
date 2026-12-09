@@ -92,7 +92,7 @@ pub fn diagnostic<'doc>(
 pub fn diff<'doc>(
     _editor: &'doc Editor,
     doc: &'doc Document,
-    _view: &View,
+    view: &View,
     theme: &Theme,
     _is_focused: bool,
 ) -> GutterFn<'doc> {
@@ -101,7 +101,35 @@ pub fn diff<'doc>(
     let modified = theme.get("diff.delta.gutter");
     if let Some(diff_handle) = doc.diff_handle() {
         let hunks = diff_handle.load();
-        let mut hunk_i = 0;
+        let text = doc.text().slice(..);
+        let anchor = doc.view_offset(view.id).anchor.min(text.len_chars());
+        let folds = doc.folds(view.id);
+        let start_char = if folds.is_empty() {
+            anchor
+        } else {
+            let idx = folds.partition_point(|fold| fold.end <= anchor);
+            folds
+                .get(idx)
+                .filter(|fold| fold.contains(&anchor))
+                .map_or(anchor, |fold| fold.start)
+        };
+        let first_line = text.char_to_line(start_char) as u32;
+        // Binary search the first hunk that can affect `first_line` or later instead of
+        // scanning from hunk 0 on every frame.
+        let mut lo = 0u32;
+        let mut hi = hunks.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mid_hunk = hunks.nth_hunk(mid);
+            if mid_hunk.after.end < first_line
+                || (!mid_hunk.is_pure_removal() && mid_hunk.after.end == first_line)
+            {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut hunk_i = lo;
         let mut hunk = hunks.nth_hunk(hunk_i);
         Box::new(
             move |line: usize, _selected: bool, first_visual_line: bool, out: &mut String| {

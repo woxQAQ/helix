@@ -893,3 +893,71 @@ async fn shrink_selection_after_edit() -> anyhow::Result<()> {
     )
     .await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mouse_scroll_burst_coalescing_and_gutter_hit_testing() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    use crossterm::event::{
+        Event, KeyEvent, KeyModifiers as Modifiers, MouseEvent, MouseEventKind,
+    };
+    use helix_view::input::parse_macro;
+    use std::time::Duration;
+    #[cfg(not(windows))]
+    use termina::event::{Event, KeyEvent, Modifiers, MouseEvent, MouseEventKind};
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    let content: String = std::iter::once("#[l|]#ine 000\n".to_string())
+        .chain((1..400).map(|i| format!("line {i:03}\n")))
+        .collect();
+    let mut app = AppBuilder::new().with_input_text(content).build()?;
+    let scroll_lines = app.editor.config().scroll_lines.unsigned_abs();
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut rx_stream = UnboundedReceiverStream::new(rx);
+
+    // Burst 10 text-area scrolls interleaved with mouse moves, then 2 gutter scrolls,
+    // immediately followed by a key sequence to verify pending_event ordering.
+    for i in 0..10u16 {
+        tx.send(Ok(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 10 + i,
+            row: 5,
+            modifiers: Modifiers::NONE,
+        })))?;
+        tx.send(Ok(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 20,
+            row: 10,
+            modifiers: Modifiers::NONE,
+        })))?;
+    }
+    for _ in 0..2 {
+        tx.send(Ok(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 10,
+            modifiers: Modifiers::NONE,
+        })))?;
+    }
+    for key_event in parse_macro("i!<esc>")? {
+        tx.send(Ok(Event::Key(KeyEvent::from(key_event))))?;
+    }
+
+    assert!(app.event_loop_until_idle(&mut rx_stream).await);
+
+    let (view, doc) = helix_view::current_ref!(app.editor);
+    let top_line = doc.text().char_to_line(doc.view_offset(view.id).anchor);
+    assert_eq!(top_line, 12 * scroll_lines);
+    let cursor_line = doc
+        .selection(view.id)
+        .primary()
+        .cursor_line(doc.text().slice(..));
+    assert!(doc.text().line(cursor_line).to_string().starts_with('!'));
+
+    for key_event in parse_macro("<esc>:q!<ret>")? {
+        tx.send(Ok(Event::Key(KeyEvent::from(key_event))))?;
+    }
+    tokio::time::timeout(Duration::from_millis(500), app.event_loop(&mut rx_stream)).await?;
+    assert!(app.close().await.is_empty());
+    Ok(())
+}

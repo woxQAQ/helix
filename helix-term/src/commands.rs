@@ -2098,19 +2098,15 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
     let doc_text = doc.text().slice(..);
     let viewport = view.inner_area(doc);
     let text_fmt = doc.text_format(viewport.width, None);
+    let mut annotations = view.text_annotations(&*doc, None);
     (view_offset.anchor, view_offset.vertical_offset) = char_idx_at_visual_offset(
         doc_text,
         view_offset.anchor,
         view_offset.vertical_offset as isize + offset,
         0,
         &text_fmt,
-        // &annotations,
-        &view.text_annotations(&*doc, None),
+        &annotations,
     );
-    doc.set_view_offset(view.id, view_offset);
-
-    let doc_text = doc.text().slice(..);
-    let mut annotations = view.text_annotations(&*doc, None);
 
     if sync_cursor {
         let movement = match cx.editor.mode {
@@ -2133,11 +2129,10 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
             )
         });
         drop(annotations);
+        doc.set_view_offset(view.id, view_offset);
         doc.set_selection(view.id, selection);
         return;
     }
-
-    let view_offset = doc.view_offset(view.id);
 
     let mut head;
     match direction {
@@ -2155,6 +2150,8 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
                 head = next_grapheme_boundary(doc_text, head);
             }
             if head <= cursor {
+                drop(annotations);
+                doc.set_view_offset(view.id, view_offset);
                 return;
             }
         }
@@ -2169,6 +2166,8 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
             )
             .0;
             if head >= cursor {
+                drop(annotations);
+                doc.set_view_offset(view.id, view_offset);
                 return;
             }
         }
@@ -2186,6 +2185,7 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
     let idx = sel.primary_index();
     sel = sel.replace(idx, prim_sel);
     drop(annotations);
+    doc.set_view_offset(view.id, view_offset);
     doc.set_selection(view.id, sel);
 }
 

@@ -248,44 +248,41 @@ impl EditorView {
             decorations.add_decoration(line_decoration);
         }
 
-        let syntax_highlighter = Self::doc_syntax_highlighter(
-            doc,
-            view_offset.anchor,
-            inner.height,
-            &text_annotations,
-            &loader,
-        );
+        let text = doc.text().slice(..);
+        let row = text.char_to_line(view_offset.anchor.min(text.len_chars()));
+        let visible_bytes = Self::viewport_byte_range(text, row, inner.height, &text_annotations);
+        let visible_chars =
+            text.byte_to_char(visible_bytes.start)..text.byte_to_char(visible_bytes.end);
+
+        let syntax_highlighter = doc.syntax().map(|syntax| {
+            syntax.highlighter(
+                text,
+                &loader,
+                visible_bytes.start as u32..visible_bytes.end as u32,
+            )
+        });
         let mut overlays = Vec::new();
 
-        overlays.push(Self::overlay_syntax_highlights(
-            doc,
-            view_offset.anchor,
-            inner.height,
-            &text_annotations,
-        ));
+        overlays.push(text_annotations.collect_overlay_highlights(visible_chars.clone()));
 
         if doc
             .language_config()
             .and_then(|config| config.rainbow_brackets)
             .unwrap_or(config.rainbow_brackets)
         {
-            if let Some(overlay) = Self::doc_rainbow_highlights(
-                doc,
-                view_offset.anchor,
-                inner.height,
-                &text_annotations,
-                theme,
-                &loader,
-            ) {
+            if let Some(overlay) =
+                Self::doc_rainbow_highlights_in_range(doc, visible_bytes.clone(), theme, &loader)
+            {
                 overlays.push(overlay);
             }
         }
 
-        if let Some(overlay) = Self::doc_document_link_highlights(doc, theme) {
+        if let Some(overlay) = Self::doc_document_link_highlights(doc, theme, visible_chars.clone())
+        {
             overlays.push(overlay);
         }
 
-        Self::doc_diagnostics_highlights_into(doc, theme, &mut overlays);
+        Self::doc_diagnostics_highlights_into(doc, theme, visible_chars, &mut overlays);
 
         if is_focused {
             if config.lsp.auto_document_highlight {
@@ -449,7 +446,7 @@ impl EditorView {
             .for_each(|area| surface.set_style(area, ruler_theme))
     }
 
-    fn viewport_byte_range(
+    pub(crate) fn viewport_byte_range(
         text: helix_core::RopeSlice,
         row: usize,
         height: u16,
@@ -462,10 +459,16 @@ impl EditorView {
         let row = annotations
             .fold_at(anchor)
             .map_or(row.min(last_line), |fold| text.char_to_line(fold.start));
+        let start_char = text.line_to_char(row);
         let mut last_visible_line = (row + height as usize).saturating_sub(1);
-        for fold in annotations.folds() {
+        let folds = annotations.folds();
+        let first_fold = folds.partition_point(|fold| fold.end <= start_char);
+        for fold in &folds[first_fold..] {
             let first = text.char_to_line(fold.start);
-            if first >= row && first <= last_visible_line {
+            if first > last_visible_line {
+                break;
+            }
+            if first >= row {
                 last_visible_line += text.char_to_line(fold.end) - first;
             }
         }
@@ -519,10 +522,20 @@ impl EditorView {
         theme: &Theme,
         loader: &syntax::Loader,
     ) -> Option<OverlayHighlights> {
-        let syntax = doc.syntax()?;
         let text = doc.text().slice(..);
         let row = text.char_to_line(anchor.min(text.len_chars()));
         let visible_range = Self::viewport_byte_range(text, row, height, annotations);
+        Self::doc_rainbow_highlights_in_range(doc, visible_range, theme, loader)
+    }
+
+    fn doc_rainbow_highlights_in_range(
+        doc: &Document,
+        visible_range: ops::Range<usize>,
+        theme: &Theme,
+        loader: &syntax::Loader,
+    ) -> Option<OverlayHighlights> {
+        let syntax = doc.syntax()?;
+        let text = doc.text().slice(..);
         let start = syntax::child_for_byte_range(
             &syntax.tree().root_node(),
             visible_range.start as u32..visible_range.end as u32,
@@ -533,14 +546,21 @@ impl EditorView {
         Some(syntax.rainbow_highlights(text, theme.rainbow_length(), loader, range))
     }
 
-    /// Get highlight spans for document diagnostics
+    /// Get highlight spans for document diagnostics intersecting `visible_range`.
     pub fn doc_diagnostics_highlights_into(
         doc: &Document,
         theme: &Theme,
+        visible_range: ops::Range<usize>,
         overlay_highlights: &mut Vec<OverlayHighlights>,
     ) {
+        let diagnostics = doc.diagnostics();
         // Skip redundant work if no diagnostics.
-        if doc.diagnostics().is_empty() {
+        if diagnostics.is_empty() {
+            return;
+        }
+        let end_idx = diagnostics.partition_point(|d| d.range.start < visible_range.end);
+        let diagnostics = &diagnostics[..end_idx];
+        if diagnostics.is_empty() {
             return;
         }
 
@@ -585,7 +605,10 @@ impl EditorView {
             }
         };
 
-        for diagnostic in doc.diagnostics() {
+        for diagnostic in diagnostics {
+            if diagnostic.range.end <= visible_range.start {
+                continue;
+            }
             // Separate diagnostics into different Vecs by severity.
             let vec = match diagnostic.severity {
                 Some(Severity::Info) => &mut info_vec,
@@ -624,40 +647,37 @@ impl EditorView {
             }
         }
 
-        overlay_highlights.push(OverlayHighlights::Homogeneous {
-            highlight: get_scope_of("diagnostic"),
-            ranges: default_vec,
-        });
-        if let Some(highlight) = unnecessary {
+        if !default_vec.is_empty() {
+            overlay_highlights.push(OverlayHighlights::Homogeneous {
+                highlight: get_scope_of("diagnostic"),
+                ranges: default_vec,
+            });
+        }
+        if let Some(highlight) = unnecessary.filter(|_| !unnecessary_vec.is_empty()) {
             overlay_highlights.push(OverlayHighlights::Homogeneous {
                 highlight,
                 ranges: unnecessary_vec,
             });
         }
-        if let Some(highlight) = deprecated {
+        if let Some(highlight) = deprecated.filter(|_| !deprecated_vec.is_empty()) {
             overlay_highlights.push(OverlayHighlights::Homogeneous {
                 highlight,
                 ranges: deprecated_vec,
             });
         }
-        overlay_highlights.extend([
-            OverlayHighlights::Homogeneous {
-                highlight: get_scope_of("diagnostic.info"),
-                ranges: info_vec,
-            },
-            OverlayHighlights::Homogeneous {
-                highlight: get_scope_of("diagnostic.hint"),
-                ranges: hint_vec,
-            },
-            OverlayHighlights::Homogeneous {
-                highlight: get_scope_of("diagnostic.warning"),
-                ranges: warning_vec,
-            },
-            OverlayHighlights::Homogeneous {
-                highlight: get_scope_of("diagnostic.error"),
-                ranges: error_vec,
-            },
-        ]);
+        for (scope, ranges) in [
+            ("diagnostic.info", info_vec),
+            ("diagnostic.hint", hint_vec),
+            ("diagnostic.warning", warning_vec),
+            ("diagnostic.error", error_vec),
+        ] {
+            if !ranges.is_empty() {
+                overlay_highlights.push(OverlayHighlights::Homogeneous {
+                    highlight: get_scope_of(scope),
+                    ranges,
+                });
+            }
+        }
     }
 
     pub fn doc_document_highlights(
@@ -684,18 +704,22 @@ impl EditorView {
     pub fn doc_document_link_highlights(
         doc: &Document,
         theme: &Theme,
+        visible_range: ops::Range<usize>,
     ) -> Option<OverlayHighlights> {
-        let highlight = theme
-            .find_highlight_exact("markup.link.url")
-            .or_else(|| theme.find_highlight_exact("markup.link"))?;
-
         if doc.document_links.is_empty() {
             return None;
         }
 
+        let highlight = theme
+            .find_highlight_exact("markup.link.url")
+            .or_else(|| theme.find_highlight_exact("markup.link"))?;
+
         let mut ranges: Vec<ops::Range<usize>> = Vec::new();
         for link in &doc.document_links {
-            if link.start >= link.end {
+            if link.start >= link.end
+                || link.end <= visible_range.start
+                || link.start >= visible_range.end
+            {
                 continue;
             }
 
@@ -1559,6 +1583,9 @@ impl EditorView {
         if (self.bufferline_area.y..self.bufferline_area.bottom()).contains(&row)
             && (self.bufferline_area.x..self.bufferline_area.right()).contains(&column)
         {
+            if kind == MouseEventKind::Moved {
+                return EventResult::Ignored(None);
+            }
             if matches!(
                 kind,
                 MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
@@ -1718,8 +1745,17 @@ impl EditorView {
                     _ => unreachable!(),
                 };
 
-                match pos_and_view(cxt.editor, row, column, false) {
-                    Some((_, view_id)) => cxt.editor.tree.focus = view_id,
+                // O(1) view rectangle hit-test instead of running DocumentFormatter via pos_and_view.
+                let view_id = cxt.editor.tree.views().find_map(|(view, _focus)| {
+                    let area = view.area.clip_bottom(1);
+                    (row >= area.top()
+                        && row < area.bottom()
+                        && column >= area.left()
+                        && column < area.right())
+                    .then_some(view.id)
+                });
+                match view_id {
+                    Some(view_id) => cxt.editor.tree.focus = view_id,
                     None => return EventResult::Ignored(None),
                 }
 
@@ -2256,7 +2292,8 @@ impl Component for EditorView {
             on_next_key_callback: None,
             jobs: context.jobs,
         };
-        if matches!(event, Event::Mouse(mouse) if mouse.row == self.terminal_statusline.y
+        if matches!(event, Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved
+            && mouse.row == self.terminal_statusline.y
             && self.terminal_statusline.height > 0
             && mouse.column >= self.terminal_statusline.x
             && mouse.column < self.terminal_statusline.right())

@@ -10,7 +10,7 @@
 ; block comments. For line comments (which are more common),
 ; upstream changes to the grammar are required.
 (source_file
-  (comment) @injection.content . (comment)* . [
+  (comment)+ @injection.content . [
     (package_clause) ; `package`
     (type_declaration) ; `type`
     (function_declaration) ; `func`

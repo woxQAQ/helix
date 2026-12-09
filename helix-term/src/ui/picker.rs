@@ -1001,9 +1001,17 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                 }
             }
 
+            let text = doc.text().slice(..);
+            let row = text.char_to_line(offset.anchor.min(text.len_chars()));
+            let visible_bytes =
+                EditorView::viewport_byte_range(text, row, area.height, &annotations);
+            let visible_chars =
+                text.byte_to_char(visible_bytes.start)..text.byte_to_char(visible_bytes.end);
+
             EditorView::doc_diagnostics_highlights_into(
                 doc,
                 &cx.editor.theme,
+                visible_chars,
                 &mut overlay_highlights,
             );
 

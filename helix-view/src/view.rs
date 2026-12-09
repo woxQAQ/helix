@@ -406,11 +406,18 @@ impl View {
     #[inline]
     pub fn estimate_last_doc_line(&self, doc: &Document) -> usize {
         let doc_text = doc.text().slice(..);
-        let line = doc_text.char_to_line(doc.view_offset(self.id).anchor.min(doc_text.len_chars()));
+        let anchor = doc.view_offset(self.id).anchor.min(doc_text.len_chars());
+        let line = doc_text.char_to_line(anchor);
+        let start_char = doc_text.line_to_char(line);
         let mut last = line + self.inner_height();
-        for fold in doc.folds(self.id) {
+        let folds = doc.folds(self.id);
+        let first_fold = folds.partition_point(|fold| fold.end <= start_char);
+        for fold in &folds[first_fold..] {
             let first = doc_text.char_to_line(fold.start);
-            if first >= line && first <= last {
+            if first > last {
+                break;
+            }
+            if first >= line {
                 last += doc_text.char_to_line(fold.end) - first;
             }
         }
